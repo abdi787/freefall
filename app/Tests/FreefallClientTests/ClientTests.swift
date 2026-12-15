@@ -464,4 +464,14 @@ import Testing
         // character keys resolve through the live layout to some code that types them
         if let a = KeyboardLayout.shared.resolve("a") { #expect(a < 128) }
     }
+
+    @Test func keyboardLayoutResolvesFromBackgroundQueueWithoutCrash() async {
+        await MainActor.run { KeyboardLayout.shared.warmUp() }
+        let code: UInt16? = await withCheckedContinuation { c in
+            DispatchQueue(label: "test.freefall.exec").async {
+                c.resume(returning: KeyboardLayout.shared.resolve("a"))
+            }
+        }
+        #expect(code != nil && code! < 128)
+    }
 }
