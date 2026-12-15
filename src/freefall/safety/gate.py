@@ -154,9 +154,9 @@ class SafetyGate:
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently. Only here do we know what ran before this line.
-        if v.action == "allow" and (cmd.verb == "hold" or (
-            self.held and cmd.verb in CHECK_VERBS | {"move", "scroll"}
-        )):
+        if v.action == "allow" and not (self.allow_drag and cmd.args.get("key") == "mouse" and cmd.verb == "hold") and (
+            cmd.verb == "hold" or (self.held and cmd.verb in CHECK_VERBS | {"move", "scroll"})
+        ):
             return Verdict("confirm", "held input: " + ", ".join(sorted(self.held)) if self.held else "hold mouse")
         return v
 

@@ -108,7 +108,7 @@ _INTERACTIVE_SHORT = {"Btn", "Input", "Link", "Menu", "Check", "Radio", "Tab", "
 
 
 def format_ax_elements(
-    elements: list[dict], frame: Frame, task: str, space: str, *, limit: int = 55
+    elements: list[dict], frame: Frame, task: str, space: str, *, limit: int = 35
 ) -> str | None:
     """Compact exact-center UI map from macOS Accessibility for the planner."""
     if not elements or frame.width <= 0 or frame.height <= 0:
@@ -134,16 +134,24 @@ def format_ax_elements(
         )
         if not raw_lbl:
             continue
-        lbl = re.sub(r"\s+", " ", raw_lbl)[:36].replace('"', "'")
+        # Strip bidi/invisible control marks WhatsApp embeds in labels.
+        clean_lbl = re.sub(r"[\u200e\u200f\u202a-\u202e\ufeff]+", "", raw_lbl)
+        clean_lbl = re.sub(r"\s+", " ", clean_lbl).strip()
+        if not clean_lbl:
+            continue
+        short = _ROLE_SHORT.get(role, role.removeprefix("AX") or "El")
+        el_toks = set(re.findall(r"[^\W_]+", clean_lbl.lower()))
+        matches_task = bool(task_toks and (task_toks & el_toks or any(t in clean_lbl.lower() for t in task_toks if len(t) >= 3)))
+        # Drop long non-matching chat-message text blobs so buttons/toolbar stay in budget.
+        if short == "Txt" and len(clean_lbl) > 28 and not matches_task:
+            continue
+        lbl = clean_lbl[:28].replace('"', "'")
         cx = round(cx_px * 1000 / frame.width) if grid else round(cx_px)
         cy = round(cy_px * 1000 / frame.height) if grid else round(cy_px)
         key = (lbl.lower(), cx // 10, cy // 10)
         if key in seen:
             continue
         seen.add(key)
-        short = _ROLE_SHORT.get(role, role.removeprefix("AX") or "El")
-        el_toks = set(re.findall(r"[^\W_]+", lbl.lower()))
-        matches_task = bool(task_toks and (task_toks & el_toks or any(t in lbl.lower() for t in task_toks if len(t) >= 3)))
         prio = 3 if matches_task else (2 if short in _INTERACTIVE_SHORT else 1)
         items.append((prio, cy, cx, f'{short} "{lbl}" {cx} {cy}'))
     if not items:

@@ -224,12 +224,20 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not tokens:
             return bad(f"{verb} needs KEY")
         if tokens[0].lower() == "mouse":
-            # hold mouse [left|right|middle] / release mouse: press or release a
-            # button at the current pointer (pair with move for drags).
-            button = tokens[1].lower() if len(tokens) > 1 else "left"
+            # hold mouse [X Y] [left|right|middle] / release mouse [X Y] [left|right|middle]
+            rest_toks = tokens[1:]
+            xy = _nums(rest_toks, 2)
+            if xy is not None:
+                if not in_bounds(*xy):
+                    return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+                rest_toks = rest_toks[2:]
+            button = rest_toks[0].lower() if rest_toks else "left"
             if button not in {"left", "right", "middle"}:
-                return bad(f"unknown mouse button {tokens[1]!r}")
-            return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
+                return bad(f"unknown mouse button {rest_toks[0]!r}")
+            args: dict[str, Any] = {"key": "mouse", "button": button, "modifier": False}
+            if xy is not None:
+                args["x"], args["y"] = xy[0], xy[1]
+            return Command(verb, args, raw, index)
         key = normalize_key(tokens[0])
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
@@ -309,7 +317,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     Points and inspect sizes are scaled; scroll amounts (DX DY) stay as they
     are, since the grammar defines them as an amount to scroll, not a place.
     """
-    if cmd.verb not in POINTER:
+    if cmd.verb not in POINTER and not (cmd.verb in {"hold", "release"} and "x" in cmd.args):
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
@@ -318,7 +326,10 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     if cmd.verb == "inspect":
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
     out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
-    out.raw = format_command(out)
+    if cmd.verb in {"hold", "release"} and a.get("key") == "mouse":
+        out.raw = f"{cmd.verb} mouse {a['x']} {a['y']} {a.get('button', 'left')}"
+    else:
+        out.raw = format_command(out)
     return out
 
 

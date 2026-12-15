@@ -132,6 +132,28 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
+        if cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
+            # Swift client expects `move X Y` followed by `hold mouse [button]` (no X Y on hold/release).
+            button = cmd.args.get("button", "left")
+            if not s.local and cmd.verb == "hold" and "x" in cmd.args and "y" in cmd.args:
+                orig_id = s.cmd_id
+                s.serial += 1
+                move_id = f"c_{s.serial:012d}"
+                s.cmd_id = move_id
+                move_item = dict(
+                    cmd_id=move_id,
+                    line=f"move {cmd.args['x']} {cmd.args['y']}",
+                    seq=frame.seq,
+                    frame_seq=(s.ring.newest().seq if s.ring.newest() is not None else frame.seq),
+                    mode=s.mode,
+                    target=dict(x=cmd.args["x"], y=cmd.args["y"], display=frame.meta.get("display", 0)),
+                )
+                await s.label("Working")
+                try:
+                    await s.request(move_id, "computer.commands", 30, cmds=[move_item])
+                finally:
+                    s.cmd_id = orig_id
+            cmd = Command(cmd.verb, {"key": "mouse", "button": button, "modifier": False}, f"{cmd.verb} mouse {button}", cmd.index, source=cmd.source)
         if cmd.verb == "wait":
             if s.mode != "dry-run":
                 await asyncio.sleep(cmd.args["ms"] / 1000.0)

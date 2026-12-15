@@ -647,3 +647,16 @@ def test_ax_map_crosshair_repeat_guard_and_media_control():
     r_bad = asyncio.run(macos_act.media_control("teleport", dry_run=True))
     assert r_ok["ok"] and r_ok["dry_run"]
     assert not r_bad["ok"]
+
+    # hold mouse X Y parsing, grid conversion, and allow_drag approval
+    from freefall.commands import grid_to_frame
+    from freefall.safety.gate import SafetyGate, Verdict
+
+    hm = parse_line("hold mouse 800 500")
+    rm = parse_line("release mouse 800 500 left")
+    assert isinstance(hm, Command) and hm.args["x"] == 800 and hm.args["y"] == 500 and hm.args["button"] == "left"
+    assert isinstance(rm, Command) and rm.verb == "release" and rm.args["key"] == "mouse"
+    hm_px = grid_to_frame(hm, 1000, 800)
+    assert hm_px.args["x"] == 800 and hm_px.args["y"] == 400
+    assert SafetyGate(allow_drag=True).ordered_verdict(hm, Verdict("allow")).action == "allow"
+    assert SafetyGate(allow_drag=False).ordered_verdict(hm, Verdict("allow")).action == "confirm"

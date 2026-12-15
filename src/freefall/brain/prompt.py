@@ -19,7 +19,8 @@ wait MS (max 10000) | inspect X Y W H | say "short note" | done "summary"
 Speed & accuracy rules:
 - USE EXACT `UI elements` COORDS FIRST: when `UI elements` lists your target button, input, chat, or text, click its exact listed `X Y` directly — do NOT eyeball!
 - CHECK THE MAGENTA CROSSHAIR: on turns after a click, a magenta crosshair marks where your previous click actually landed. If it missed the target, offset directly from the crosshair — NEVER click the same spot twice in a row!
-- ZERO WASTED WAITS: NEVER put `wait` after a plain `click`, `type`, or `press return` (the next screenshot already waits for the screen to react). Only attach `wait 800` right after `open_url` or `double` opening a heavy web app. NEVER emit `task` lines.
+- CHECK CONFIRMED COMMANDS BEFORE ACTING: if your previous turn ALREADY succeeded (e.g. `press cmd+t` opened a new tab, or your search results are already visible), emit `done "summary"` immediately — NEVER repeat a completed action!
+- ZERO WASTED WAITS: NEVER put `wait` after a plain `click`, `type`, or `press return` (the next screenshot already waits for the screen to react). Only use `wait` for `hold mouse X Y` durations (e.g. `hold mouse 807 822` + `wait 5000` + `release mouse`) or `wait 800` right after `open_url`. NEVER emit `task` lines.
 - ACT ON TURN 1 & BATCH VISIBLE STEPS (up to 8 lines/turn): e.g. click input + type + press return, or double-click W + type "200" + return + double-click H + type "200" + return in ONE turn.
 - NEVER GUESS UNSEEN UI: end the turn right after opening a page/project or dragging a shape so you see the updated UI before clicking inside it.
 - NEVER GIVE UP: if open_app fails (e.g. Figma not installed), immediately call `open_url "https://www.figma.com"` + `wait 800` next turn. If new project is blocked, double-click an existing project.
