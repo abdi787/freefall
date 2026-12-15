@@ -174,3 +174,20 @@ def test_gemini_429_503_fallback(mock, monkeypatch):
         "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
     ]
+
+
+def test_fireworks_reasoning_none_and_failover(mock, monkeypatch):
+    def handler(request):
+        body = json.loads(request.content)
+        assert body.get("reasoning_effort") == "none"
+        if "kimi-k3p1" in body["model"]:
+            return httpx.Response(429, json={"error": {"message": "Rate limited"}})
+        return sse([{"choices": [{"delta": {"content": "click 112 217\n"}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, FIREWORKS_API_KEY="fw-test")
+    cfg.fallback_models = ["accounts/fireworks/models/qwen4-max"]
+    p = get_provider("fireworks:accounts/fireworks/routers/kimi-k3p1-pro-ultrafast", cfg)
+    assert p.coordinate_space == "pixels"
+    assert collect(p) == ["click 112 217\n"]
+    assert len(seen) == 2

@@ -69,7 +69,14 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
-            self.telemetry.event("session_open", provider=cfg.provider, decider=cfg.decider, stt=cfg.stt, live_provider=cfg.live_provider)
+            self.telemetry.event(
+                "session_open",
+                provider=cfg.provider,
+                planner_provider=getattr(cfg, "planner_provider", "") or cfg.provider,
+                decider=cfg.decider,
+                stt=cfg.stt,
+                live_provider=cfg.live_provider,
+            )
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -153,16 +160,19 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
-        if not self.local and self.cfg.provider.startswith("gemini") and self.cfg.api_key("gemini"):
-            asyncio.create_task(self._warm_gemini_tls())
+        if not self.local:
+            asyncio.create_task(self._warm_planner_tls())
 
-    async def _warm_gemini_tls(self):
+    async def _warm_planner_tls(self):
         """Pre-establish pooled HTTPS connection so planner turn 1 skips cold TLS handshake."""
         try:
+            from ..config import split_spec
             from ..providers._http import client
 
-            base = self.cfg.base_url("gemini")
-            if base:
+            spec = getattr(self.cfg, "planner_provider", "") or self.cfg.provider
+            vendor, _ = split_spec(spec)
+            base = self.cfg.base_url(vendor)
+            if base and base.startswith("https://") and self.cfg.api_key(vendor):
                 await client(base).head(base, timeout=3.0)
         except Exception:
             pass
@@ -360,6 +370,7 @@ class Session:
     def brain(self, provider=None, decider=None, planning=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
+        spec = provider or (cfg.planner_provider if planning and cfg.planner_provider else cfg.provider)
         decision = get_decider(decider or cfg.decider, cfg)
         done_verifier = None
         if planning and cfg.verify_done_provider:
@@ -367,10 +378,10 @@ class Session:
                 done_verifier = get_decider(cfg.verify_done_provider, cfg)
             except Exception:
                 done_verifier = None
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
+        sink = WireSink(self, scripted=planning and scripted(spec))
         sink.held.keys = list(self.state.get("held", []))
         b = SessionBrain(
-            provider=get_provider(provider or cfg.provider, cfg),
+            provider=get_provider(spec, cfg),
             decider=decision,
             done_verifier=done_verifier,
             ax_query=(self.ax_query if planning and "ax.query" in self.capabilities else None),

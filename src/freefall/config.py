@@ -10,10 +10,33 @@ works without the key touching disk.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+_KEYCHAIN_CACHE: dict[str, str | None] = {}
+
+
+def _keychain_lookup(account: str) -> str | None:
+    """Read an API key stored by Freefall.app in macOS login Keychain (cached)."""
+    if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    if account in _KEYCHAIN_CACHE:
+        return _KEYCHAIN_CACHE[account]
+    try:
+        out = subprocess.check_output(
+            ["security", "find-generic-password", "-s", "ai.freefall.app", "-a", account, "-w"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        _KEYCHAIN_CACHE[account] = out or None
+    except Exception:
+        _KEYCHAIN_CACHE[account] = None
+    return _KEYCHAIN_CACHE[account]
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
@@ -21,6 +44,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
+    "fireworks": ["FIREWORKS_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
@@ -34,6 +58,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -70,6 +95,7 @@ class Config:
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
+    planner_provider: str = ""  # optional override for autonomous planner tasks (keeps CLI/app provider for live/fallback)
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -125,6 +151,10 @@ class Config:
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
             value = os.environ.get(name)
+            if value:
+                return value
+        for name in self.key_envs.get(vendor, []):
+            value = _keychain_lookup(name)
             if value:
                 return value
         return None

@@ -1,7 +1,8 @@
-"""OpenAI-compatible Chat Completions streaming: Ollama, LM Studio, vLLM, any
-server that speaks /v1/chat/completions. OpenRouter subclasses this."""
+"""OpenAI-compatible Chat Completions streaming: Fireworks, Groq, Ollama, LM Studio,
+vLLM, or any server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 from __future__ import annotations
 
+import asyncio
 from typing import AsyncIterator, Sequence
 
 from ..commands import model_space
@@ -9,7 +10,14 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def build_payload(
+    model: str,
+    messages: list[Message],
+    images: Sequence[Frame],
+    max_tokens: int,
+    *,
+    reasoning_effort: str | None = None,
+) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
         if not out or out[-1]["role"] != "user":
@@ -19,14 +27,17 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
-    return {
+    payload: dict = {
         "model": model,
         "messages": out,
         "stream": True,
         "max_tokens": max_tokens,
-        "temperature": 0.2,
+        "temperature": 0.15,
         "stream_options": {"include_usage": True},
     }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    return payload
 
 
 class OpenAICompatibleProvider:
@@ -34,7 +45,16 @@ class OpenAICompatibleProvider:
     supports_audio_in = False
     vendor = "openai-compatible"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str | None = None):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str | None = None,
+        *,
+        reasoning_effort: str | None | bool = "auto",
+        fallback_models: Sequence[str] = (),
+    ):
         if vendor:
             self.vendor = vendor
         self.model = model
@@ -42,6 +62,14 @@ class OpenAICompatibleProvider:
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
+        # Fireworks thinking VLMs (Kimi K3.1, DeepSeek V4.1, Qwen4) default to long
+        # reasoning_content unless reasoning_effort="none" is passed.
+        if reasoning_effort == "auto":
+            is_fireworks = self.vendor == "fireworks" or "fireworks.ai" in (base_url or "")
+            self.reasoning_effort: str | None = "none" if is_fireworks else None
+        else:
+            self.reasoning_effort = reasoning_effort if isinstance(reasoning_effort, str) else None
+        self.fallback_models = [m for m in fallback_models if m and m != model]
         # One endpoint, many vendors' models: Gemini models (e.g. OpenRouter's
         # google/gemini-*) point on a 0-1000 grid, the rest in pixels.
         self.coordinate_space = model_space(model)
@@ -52,8 +80,22 @@ class OpenAICompatibleProvider:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        return build_payload(self.model, messages, images, max_tokens)
+    def payload(
+        self,
+        messages: list[Message],
+        images: Sequence[Frame],
+        max_tokens: int,
+        *,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict:
+        return build_payload(
+            model or self.model,
+            messages,
+            images,
+            max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
 
     async def stream(
         self,
@@ -65,30 +107,63 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {msg[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
-        self.timing.mark_done()
+        candidates = [self.model, *self.fallback_models]
+        idx = 0
+        effort = self.reasoning_effort
+        retried_backoff = False
+        while True:
+            cur_model = candidates[idx]
+            self.timing = StreamTiming()
+            yielded = False
+            try:
+                async for ev in sse_json(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers(),
+                    payload=self.payload(messages, images, max_tokens, model=cur_model, reasoning_effort=effort),
+                    timing=self.timing,
+                    base_url=self.base_url,
+                ):
+                    if "error" in ev:
+                        err = ev["error"]
+                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        raise ProviderError(f"{self.vendor} error: {msg[:200]}")
+                    for choice in ev.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            self.timing.mark_token()
+                            yielded = True
+                            yield text
+                    usage = ev.get("usage")
+                    if usage:
+                        self.timing.input_tokens = usage.get("prompt_tokens")
+                        self.timing.output_tokens = usage.get("completion_tokens")
+            except ProviderError as exc:
+                err_s = str(exc)
+                if effort is not None and not yielded and "HTTP 400" in err_s:
+                    effort = None
+                    if idx == 0:
+                        self.reasoning_effort = None
+                    continue
+                if not yielded and ("HTTP 429" in err_s or "HTTP 503" in err_s):
+                    if idx + 1 < len(candidates):
+                        idx += 1
+                        continue
+                    if not retried_backoff and self.fallback_models:
+                        retried_backoff = True
+                        idx = 0
+                        await asyncio.sleep(0.6)
+                        continue
+                raise
+            self.timing.mark_done()
+            return
 
 
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
-    return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor)
+    return OpenAICompatibleProvider(
+        model,
+        config.api_key(key_vendor),
+        config.base_url(vendor),
+        vendor=vendor,
+        fallback_models=getattr(config, "fallback_models", ()),
+    )
