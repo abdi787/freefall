@@ -62,7 +62,14 @@ final class AppState: ObservableObject {
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky") } }
     @Published var countdown: Int { didSet { defaults.set(countdown, forKey: "countdown") } }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
+    @Published var overlayStyle: BuddyModel.OverlayStyle {
+        didSet {
+            defaults.set(overlayStyle.rawValue, forKey: "overlayStyle")
+            overlay.model.overlayStyle = overlayStyle
+        }
+    }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
+    @Published var autoStartLive: Bool { didSet { defaults.set(autoStartLive, forKey: "autoStartLive") } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool {
         didSet {
@@ -133,7 +140,9 @@ final class AppState: ObservableObject {
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         countdown = d.object(forKey: "countdown") as? Int ?? 3
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
+        overlayStyle = BuddyModel.OverlayStyle(rawValue: d.string(forKey: "overlayStyle") ?? "") ?? .buddy
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
+        autoStartLive = d.bool(forKey: "autoStartLive")
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
@@ -240,7 +249,11 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
-            if self.live { s.startLive(provider: LiveProviders.forApp(self.liveProvider)) }  // a reconnect keeps Live on
+            if self.live {
+                s.startLive(provider: LiveProviders.forApp(self.liveProvider))  // a reconnect keeps Live on
+            } else if self.autoStartLive && self.onboarded && self.demo != .running {
+                self.setLive(true)
+            }
         }
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.

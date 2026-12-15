@@ -72,6 +72,11 @@ public final class BuddyModel: ObservableObject {
         public var text: String?
     }
 
+    public enum OverlayStyle: String, CaseIterable, Sendable {
+        case buddy
+        case topCenter
+    }
+
     @Published public var state: BuddyState = .idle
     @Published public var labelText: String = ""
     @Published public private(set) var pose = Pose()
@@ -80,6 +85,7 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    @Published public var overlayStyle: OverlayStyle = .buddy
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}

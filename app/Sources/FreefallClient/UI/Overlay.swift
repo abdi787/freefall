@@ -54,10 +54,12 @@ struct OverlayRootView: View {
         let tip = local(pose.tip)
         let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
         let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
+        let isTopCenter = model.overlayStyle == .topCenter
+        let onPrimaryScreen = origin == .zero
         ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(model.ink) { i in InkView(ink: i, origin: origin) }
-            if !pose.trail.isEmpty && !Theme.Motion.reduce {
+            if !isTopCenter, !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
                         let p = local(d.point)
@@ -67,7 +69,7 @@ struct OverlayRootView: View {
                 }
                 .allowsHitTesting(false)
             }
-            if let r = model.ripple {
+            if !isTopCenter, let r = model.ripple {
                 let k = max(0, (pose.time - r.time) / 0.6)
                 Circle().stroke(Theme.Palette.canopy, lineWidth: 2)
                     .frame(width: 26, height: 26)
@@ -76,7 +78,11 @@ struct OverlayRootView: View {
                     .position(local(r.point))
                     .allowsHitTesting(false)
             }
-            if model.visible && onThisScreen {
+            if model.visible && isTopCenter && (onThisScreen || onPrimaryScreen) {
+                TopCenterHUD(model: model, time: pose.time)
+                    .frame(width: 600, alignment: .top)
+                    .position(x: size.width / 2, y: 120)
+            } else if model.visible && !isTopCenter && onThisScreen {
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
                           burst: model.burstStart.map { pose.time - $0 })
                     .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
@@ -132,10 +138,39 @@ struct InkView: View {
     }
 }
 
+/// Minimal top-center HUD (no floating cursor): appears only while listening,
+/// working, confirming, or speaking, right below the macOS menu bar.
+struct TopCenterHUD: View {
+    @ObservedObject var model: BuddyModel
+    let time: Double
+
+    var body: some View {
+        VStack(spacing: 8) {
+            PillContent(model: model, time: time, micLevel: model.micLevel, showMicBars: true)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
+                })
+            if let b = model.bubble {
+                SpeechBubble(bubble: b, time: time, tailOnLeft: false, showTail: false)
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 14)
+        .frame(height: 180, alignment: .top)
+        .animation(Theme.Motion.snappy, value: model.state)
+        .animation(Theme.Motion.snappy, value: model.bubble != nil)
+    }
+}
+
 /// Confirmation pill when a confirm is pending, else the label pill.
 struct PillContent: View {
     @ObservedObject var model: BuddyModel
     let time: Double
+    var micLevel: Double = 0
+    var showMicBars: Bool = false
+
     var body: some View {
         Group {
             if let c = model.confirm {
@@ -143,10 +178,50 @@ struct PillContent: View {
                             onApprove: { model.answerConfirm(true) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
-                LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+                if showMicBars && model.state == .listening {
+                    HStack(spacing: 8) {
+                        MicBars(level: micLevel, time: time)
+                        Text(model.labelText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink)
+                        Button(action: { model.onStop?() }) {
+                            ZStack {
+                                Circle().fill(Theme.Palette.ink.opacity(0.10))
+                                RoundedRectangle(cornerRadius: 1.5).fill(Theme.Palette.ink).frame(width: 7, height: 7)
+                            }
+                            .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Stop listening")
+                    }
+                    .padding(.leading, 11)
+                    .padding(.trailing, 5)
+                    .frame(height: 28)
+                    .floatingSurface(Capsule(), material: .ultraThinMaterial)
+                    .fixedSize()
+                } else {
+                    LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+                }
             }
         }
         .animation(Theme.Motion.snappy, value: model.state)
+    }
+}
+
+/// Compact 3-bar voice level indicator for the top-center listening pill.
+struct MicBars: View {
+    let level: Double
+    let time: Double
+    var body: some View {
+        let lv = max(0.12, min(1.0, level))
+        HStack(spacing: 2) {
+            ForEach(0..<3, id: \.self) { i in
+                let phase = sin(time * 8 + Double(i) * 1.4) * 0.25 + 0.75
+                let h = 4 + (i == 1 ? 10 : 7) * lv * (Theme.Motion.reduce ? 1 : phase)
+                Capsule()
+                    .fill(Theme.Palette.canopy)
+                    .frame(width: 2.5, height: max(3.5, h))
+            }
+        }
+        .frame(height: 14)
     }
 }
 

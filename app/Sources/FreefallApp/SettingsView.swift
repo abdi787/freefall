@@ -82,8 +82,21 @@ struct SettingsView: View {
                     }
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
                 }
-                Toggle("Show the buddy", isOn: $state.showBuddy)
-                Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle("Show overlay", isOn: $state.showBuddy)
+                if state.showBuddy {
+                    LabeledContent("Overlay style") {
+                        Picker("", selection: $state.overlayStyle) {
+                            Text("Top center (no cursor)").tag(BuddyModel.OverlayStyle.topCenter)
+                            Text("Floating buddy").tag(BuddyModel.OverlayStyle.buddy)
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+                    if state.overlayStyle == .buddy {
+                        Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                    }
+                }
+                Toggle("Always listen (start Live mode on launch)", isOn: $state.autoStartLive)
                 Toggle("Launch Freefall at login", isOn: Binding(
                     get: { launchAtLogin },
                     set: { on in

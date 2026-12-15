@@ -284,10 +284,18 @@ public struct SpeechBubble: View {
     public let bubble: BuddyModel.Bubble
     public let time: Double
     public let tailOnLeft: Bool
+    public var showTail: Bool = true
+
+    public init(bubble: BuddyModel.Bubble, time: Double, tailOnLeft: Bool, showTail: Bool = true) {
+        self.bubble = bubble
+        self.time = time
+        self.tailOnLeft = tailOnLeft
+        self.showTail = showTail
+    }
 
     public var body: some View {
         let shown = String(bubble.text.prefix(bubble.visible(at: time)))
-        HStack(spacing: 1) {
+        let content = HStack(spacing: 1) {
             Text(shown)
                 .font(Theme.Typography.bubble)
                 .foregroundStyle(bubble.style == .transcript ? Theme.Palette.ink2 : Theme.Palette.ink)
@@ -297,12 +305,19 @@ public struct SpeechBubble: View {
             }
         }
         .lineLimit(4)
-        .frame(maxWidth: 240 - 24, alignment: .leading)
+        .frame(maxWidth: showTail ? (240 - 24) : 340, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 9)
-        .padding(.leading, 12 + (tailOnLeft ? 8 : 0))
-        .padding(.trailing, 12 + (tailOnLeft ? 0 : 8))
-        .floatingSurface(BubbleShape(tailOnLeft: tailOnLeft), material: .regularMaterial)
+        .padding(.leading, 12 + (showTail && tailOnLeft ? 8 : 0))
+        .padding(.trailing, 12 + (showTail && !tailOnLeft ? 8 : 0))
+
+        Group {
+            if showTail {
+                content.floatingSurface(BubbleShape(tailOnLeft: tailOnLeft), material: .regularMaterial)
+            } else {
+                content.floatingSurface(RoundedRectangle(cornerRadius: Theme.Radius.bubble, style: .continuous), material: .regularMaterial)
+            }
+        }
         .opacity(bubble.opacity(at: time))
         .offset(y: -4 * (1 - bubble.opacity(at: time)))
         .accessibilityHidden(true)
