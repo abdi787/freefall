@@ -124,6 +124,7 @@ class SafetyGate:
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
+        allow_drag: bool = False,
     ):
         self.decider = decider
         self.fallback = LocalDecider()
@@ -134,6 +135,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.allow_drag = allow_drag
         self.held: set[str] = set()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
@@ -157,6 +159,8 @@ class SafetyGate:
         return None
 
     def needs_risk_check(self, cmd: Command) -> bool:
+        if self.allow_drag and (cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args.get("key") == "mouse")):
+            return False
         if self.mode != "off" and cmd.verb == "hold" and cmd.args.get("key") == "mouse":
             return True  # a button press, same risk as a click
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:

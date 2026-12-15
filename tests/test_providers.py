@@ -207,3 +207,81 @@ def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
     with pytest.raises(ProviderError, match="ended before message_stop"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+def test_gemini_429_fallback_models(mock, monkeypatch):
+    def handler(request):
+        if "gemini-3.5-flash-lite" in str(request.url) or "gemini-3.5-flash:" in str(request.url):
+            return httpx.Response(429, json={"error": {"status": "RESOURCE_EXHAUSTED"}})
+        return sse([{"candidates": [{"content": {"parts": [{"text": "click 10 20\n"}]}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, GEMINI_API_KEY="g-test")
+    cfg.fallback_models = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    p = get_provider("gemini:gemini-3.5-flash-lite", cfg)
+    assert collect(p) == ["click 10 20\n"]
+    assert [str(r.url).split("/models/")[1].split(":")[0] for r in seen] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+    ]
+
+
+def test_fireworks_reasoning_none_and_failover(mock, monkeypatch):
+    def handler(request):
+        body = json.loads(request.content)
+        assert body.get("reasoning_effort") == "none"
+        if "kimi-k3p1" in body["model"]:
+            return httpx.Response(429, json={"error": {"message": "Rate limited"}})
+        return sse([{"choices": [{"delta": {"content": "click 112 217\n"}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, FIREWORKS_API_KEY="fw-test")
+    cfg.fallback_models = ["accounts/fireworks/models/qwen4-max"]
+    p = get_provider("fireworks:accounts/fireworks/routers/kimi-k3p1-pro-ultrafast", cfg)
+    assert p.coordinate_space == "pixels"
+    assert collect(p) == ["click 112 217\n"]
+    assert len(seen) == 2
+
+
+def test_groq_qwen_and_cross_vendor_fallback(mock, monkeypatch):
+    from freefall.commands import Command, parse_line
+    from freefall.providers import FallbackProvider
+
+    c1 = parse_line("click [112, 347]")
+    c2 = parse_line("scroll down [898, 555]")
+    assert isinstance(c1, Command) and c1.verb == "click" and c1.args["x"] == 112 and c1.args["y"] == 347
+    assert isinstance(c2, Command) and c2.verb == "scroll" and c2.args["x"] == 898 and c2.args["dy"] == 300
+
+    def handler(request):
+        if "api.groq.com" in str(request.url):
+            body = json.loads(request.content)
+            assert body.get("reasoning_effort") == "none"
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return sse([{"candidates": [{"content": {"parts": [{"text": "click 112 347\n"}]}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, GROQ_API_KEY="gsk-test", GEMINI_API_KEY="g-test")
+    p = FallbackProvider([get_provider("groq:qwen/qwen3.8-27b", cfg), get_provider("gemini:gemini-3.5-flash-lite", cfg)])
+    assert collect(p) == ["click 112 347\n"]
+    assert len(seen) == 2 and "api.groq.com" in str(seen[0].url) and "generativelanguage.googleapis.com" in str(seen[1].url)
+
+
+def test_deepseek_flash_thinking_disabled_and_402_fallback(mock, monkeypatch):
+    from freefall.providers import FallbackProvider
+
+    def handler(request):
+        if "api.deepseek.com" in str(request.url):
+            body = json.loads(request.content)
+            assert body.get("thinking") == {"type": "disabled"}
+            assert "reasoning_effort" not in body
+            return httpx.Response(402, json={"error": {"message": "Insufficient Balance"}})
+        return sse([{"choices": [{"delta": {"content": "click 140 344\n"}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, DEEPSEEK_API_KEY="sk-test", GROQ_API_KEY="gsk-test")
+    ds = get_provider("deepseek:deepseek-flash", cfg)
+    assert ds.coordinate_space == "norm1000"
+    p = FallbackProvider([ds, get_provider("groq:qwen/qwen3.8-27b", cfg)])
+    assert collect(p) == ["click 140 344\n"]
+    assert len(seen) == 2 and "api.deepseek.com" in str(seen[0].url) and "api.groq.com" in str(seen[1].url)

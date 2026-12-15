@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -20,12 +21,36 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+_KEYCHAIN_CACHE: dict[str, str | None] = {}
+
+
+def _keychain_lookup(account: str) -> str | None:
+    """Read an API key stored by Freefall.app in macOS login Keychain (cached)."""
+    if sys.platform != "darwin" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    if account in _KEYCHAIN_CACHE:
+        return _KEYCHAIN_CACHE[account]
+    try:
+        out = subprocess.check_output(
+            ["security", "find-generic-password", "-s", "ai.freefall.app", "-a", account, "-w"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        _KEYCHAIN_CACHE[account] = out or None
+    except Exception:
+        _KEYCHAIN_CACHE[account] = None
+    return _KEYCHAIN_CACHE[account]
+
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai": ["OPENAI_API_KEY"],
     "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
+    "fireworks": ["FIREWORKS_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
+    "groq": ["GROQ_API_KEY"],
+    "deepseek": ["DEEPSEEK_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
@@ -39,6 +64,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -64,6 +92,7 @@ CONFIG_PATHS = [
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
+    "allow_drag", "planner_provider", "fallback_models", "fallback_providers",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
 })
 
@@ -120,17 +149,24 @@ class Config:
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
+    planner_provider: str = ""  # optional override for autonomous planner tasks (keeps CLI/app provider for live/fallback)
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    verify_done_provider: str = ""  # optional visual decider used ONLY to verify final `done`
+    no_same_turn_done: bool = False  # 0-ms guard: defer `done` when paired with navigation/draw/meta-only commands in the same turn
+    stale_target_s: float = 1.5  # <= 0 disables pixel stale_target drops (for animated games & multi-shape batches)
+    fallback_models: list[str] = field(default_factory=list)  # same-vendor fallback model names tried on HTTP 429/503
+    fallback_providers: list[str] = field(default_factory=list)  # cross-vendor fallback provider specs
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
+    allow_drag: bool = False  # allow drag/hold mouse without per-action confirm prompt
     # Ask before irreversible, high-risk actions (send, delete, pay,
     # credentials). False: never ask; deny rules still apply. A client can
     # turn it off per session (session.create `confirmations: false`).
@@ -159,6 +195,8 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    live_mute: bool = False  # suppress live agent TTS voice audio (text HUD replies stay visible)
+    live_planner_router: bool = False  # live listens continuously & routes complex goals to the autonomous planner
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
@@ -175,19 +213,26 @@ class Config:
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
-    # ---- secrets (never stored, read from env at call time) ----
+    # ---- secrets (never stored, read from env or macOS Keychain at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
             value = os.environ.get(name)
             if value:
                 return value
+        for name in self.key_envs.get(vendor, []):
+            value = _keychain_lookup(name)
+            if value:
+                return value
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
-        """Name of the env var that supplies the key (never the value)."""
+        """Name of the env var or Keychain entry that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
             if os.environ.get(name):
                 return name
+        for name in self.key_envs.get(vendor, []):
+            if _keychain_lookup(name):
+                return f"keychain:{name}"
         return None
 
     def base_url(self, vendor: str) -> str:

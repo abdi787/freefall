@@ -47,8 +47,8 @@ INTERACTIVE = TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "
 
 def words(text: str) -> list[str]:
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    for w in re.findall(r"[^\W_]+", text.lower()):
+        out.append(w[:-1] if len(w) > 3 and w.isascii() and w.endswith("s") and not w.endswith("ss") else w)
     return out
 
 
@@ -80,11 +80,20 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2))
+        hit = sum(
+            1
+            for w in target_words
+            if w in cw
+            or (len(w) >= 3 and any(len(x) >= 3 and (x.startswith(w) or w.startswith(x)) for x in cw))
+        )
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
-        s = s + 0.3 if role in roles else s * 0.5
+        s = s + 0.3 if role in roles else s * 0.35
+    elif role == "AXTab":
+        # Avoid browser tab bar titles ("Home / X", "Search - YouTube") hijacking
+        # page buttons unless the user explicitly asked for a tab or exact title.
+        s *= 0.65 if target_words and cw == set(target_words) else 0.45
     if role == "AXStaticText":
         s *= 0.8
     elif role not in INTERACTIVE:

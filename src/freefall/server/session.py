@@ -18,7 +18,7 @@ from ..commands import PIXELS
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
-from ..providers import get_provider
+from ..providers import FallbackProvider, get_provider
 from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame
@@ -104,6 +104,14 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+            self.telemetry.event(
+                "session_open",
+                provider=cfg.provider,
+                planner_provider=getattr(cfg, "planner_provider", "") or cfg.provider,
+                decider=cfg.decider,
+                stt=cfg.stt,
+                live_provider=cfg.live_provider,
+            )
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -199,6 +207,22 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
+        if not self.local:
+            asyncio.create_task(self._warm_planner_tls())
+
+    async def _warm_planner_tls(self):
+        """Pre-warm TLS/HTTP2 connection to the primary planner API host."""
+        try:
+            from ..config import split_spec
+            from ..providers._http import client
+
+            spec = getattr(self.cfg, "planner_provider", "") or self.cfg.provider
+            vendor, _ = split_spec(spec)
+            base = self.cfg.base_url(vendor)
+            if base and base.startswith("https://") and self.cfg.api_key(vendor):
+                await client(base).head(base, timeout=3.0)
+        except Exception:
+            pass
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -263,10 +287,14 @@ class Session:
     async def listen(self, pcm):
         try:
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            if self.telemetry:
+                self.telemetry.event("stt_transcript", stt=self.cfg.stt, text=text[:400])
             if text.strip() and not self.guard_tripped():
                 await self.start(text)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
+            if self.telemetry:
+                self.telemetry.event("stt_error", stt=self.cfg.stt, error=self.last_error)
             await self.emit(
                 "error", code="audio", message="Cannot transcribe or start task"
             )
@@ -327,6 +355,13 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                if self.telemetry:
+                    self.telemetry.event(
+                        "nack",
+                        scope=d.get("scope"),
+                        cmd_ids=d.get("cmd_ids"),
+                        released=d.get("released"),
+                    )
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
@@ -404,12 +439,36 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
+        spec = provider or (cfg.planner_provider if planning and cfg.planner_provider else cfg.provider)
+        sink = WireSink(self, scripted=planning and scripted(spec))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        if model is not None:
+            prov = model
+        else:
+            prov = get_provider(spec, cfg)
+            if planning and provider is None and getattr(cfg, "fallback_providers", None):
+                chain = [prov]
+                for alt_spec in cfg.fallback_providers:
+                    if alt_spec and alt_spec != spec:
+                        try:
+                            chain.append(get_provider(alt_spec, cfg))
+                        except Exception:
+                            pass
+                if len(chain) > 1:
+                    prov = FallbackProvider(chain)
+        done_decider = None
+        if planning and getattr(cfg, "verify_done_provider", ""):
+            try:
+                done_decider = get_decider(cfg.verify_done_provider, cfg)
+            except Exception:
+                done_decider = None
+        ax_fn = self.ax_query if (planning and "ax.query" in self.capabilities and not self.local) else None
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=prov,
             decider=decision,
+            done_decider=done_decider,
+            ax_query=ax_fn,
             ring=self.ring,
             executor=sink,
             clock=self.clock,
@@ -427,6 +486,7 @@ class Session:
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
+                no_same_turn_done=getattr(cfg, "no_same_turn_done", False),
                 guide=guide,
                 background=self.mode == "background",
             ),
@@ -457,7 +517,7 @@ class Session:
                 return self.start_instant(text, intent, mode, decider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
-        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
+        if scripted(provider or self.cfg.planner_provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
             raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
@@ -468,7 +528,7 @@ class Session:
             raise
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
-            self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode, text=text[:400])
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.plan(b, t))
@@ -492,6 +552,16 @@ class Session:
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]
             self.tasks.note(result.summary or result.status, t.id)
+            if self.telemetry:
+                self.telemetry.event(
+                    "task_done",
+                    task_id=t.id,
+                    status=result.status,
+                    summary=result.summary[:300],
+                    turns=result.turns,
+                    commands=result.commands,
+                    error=result.error[:300] if result.error else None,
+                )
             if result.status != "done":
                 self.stopped.add(t.id)
                 await self.emit(
@@ -499,13 +569,21 @@ class Session:
                     code=result.status,
                     message="Task ended without verification",
                 )
+        except asyncio.CancelledError:
+            if self.telemetry:
+                self.telemetry.event("task_cancelled", task_id=t.id)
+            raise
         except TimeoutError:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
+            if self.telemetry:
+                self.telemetry.event("task_error", task_id=t.id, error=message)
             await self.emit("error", code="timeout", message=message)
-        except Exception:
+        except Exception as exc:
             self.stopped.add(t.id)
+            if self.telemetry:
+                self.telemetry.event("task_error", task_id=t.id, error=f"{type(exc).__name__}: {exc}"[:300])
             await self.emit("error", code="task", message="Task failed")
         self.tasks.done(t.id)
         self.current = None

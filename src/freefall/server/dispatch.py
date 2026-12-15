@@ -1,15 +1,19 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import uuid
 from io import BytesIO
 
 from PIL import Image
+from ..act import macos as macos_act
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..safety.gate import SafetyGate
+
+OS_VERBS = {"open_app", "close_app", "open_url", "volume", "media"}
 
 
 def target(cmd, frame):
@@ -26,11 +30,11 @@ def target(cmd, frame):
     )
 
 
-def stale(cmd, frame, latest, now):
-    if cmd.verb in ELEMENT_REF_VERBS:
-        return False  # the client re-reads the element itself before acting
+def stale(cmd, frame, latest, now, stale_s=1.5):
+    if stale_s <= 0 or cmd.verb in ELEMENT_REF_VERBS:
+        return False  # disabled or client re-reads the element itself before acting
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame or now - frame.t <= stale_s:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
@@ -68,6 +72,7 @@ class WireGate(SafetyGate):
             # first unless the user turned confirmations off in the app.
             mode=cfg.risk_check if not live else "mutating",
             confirmations=getattr(session, "confirmations", True),
+            allow_drag=getattr(cfg, "allow_drag", False),
         )
 
         self.held = session.held
@@ -137,23 +142,69 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
+        if cmd.verb in OS_VERBS:
+            dry = s.mode == "dry-run"
+            txt = cmd.args["text"]
+            if cmd.verb == "open_app":
+                res = await macos_act.open_app(txt, dry_run=dry)
+            elif cmd.verb == "close_app":
+                res = await macos_act.close_app(txt, dry_run=dry)
+            elif cmd.verb == "open_url":
+                res = await macos_act.open_url_or_file(txt, dry_run=dry)
+            elif cmd.verb == "volume":
+                res = await macos_act.set_volume(txt, dry_run=dry)
+            else:
+                res = await macos_act.media_control(txt, dry_run=dry)
+            if not res.get("ok"):
+                return ExecResult(cmd, error=str(res.get("error") or f"{cmd.verb} failed"))
+            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            return ExecResult(cmd, posted_t=s.clock.now())
+        if cmd.verb == "wait":
+            # Sleep on the Python side so Freefall.app never holds busy=true
+            # during a wait (preventing false trackpad Paused aborts).
+            ms = int(cmd.args.get("ms", 0))
+            if ms > 0 and s.mode != "dry-run":
+                await asyncio.sleep(ms / 1000.0)
+            return ExecResult(cmd, posted_t=s.clock.now())
         if s.local:
             res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        stale_s = float(getattr(s.cfg, "stale_target_s", 1.5))
+        latest = s.ring.newest()
+        if stale(cmd, frame, latest, s.clock.now(), stale_s=stale_s):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit(
                 "ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200
             )
+        # Stamp latest frame_seq when stale_target_s <= 0 so the Swift client's
+        # FrameHistory does not drop animated buttons or multi-shape batches.
+        send_seq = latest.seq if (stale_s <= 0 and latest is not None) else frame.seq
+        wire_line = cmd.raw
+        if cmd.verb in {"hold", "release"} and cmd.args.get("key") == "mouse" and "x" in cmd.args:
+            move_id = s.cmd_id + "_mv"
+            move_item = dict(
+                cmd_id=move_id,
+                line=f"move {cmd.args['x']} {cmd.args['y']}",
+                seq=send_seq,
+                frame_seq=send_seq,
+                mode=s.mode,
+                target=dict(x=cmd.args["x"], y=cmd.args["y"], display=frame.meta.get("display", 0)),
+            )
+            await s.label("Working")
+            mrep = await s.request(move_id, "computer.commands", 30, cmds=[move_item])
+            if not mrep or mrep.get("ok") is not True:
+                return ExecResult(cmd, error=(mrep or {}).get("error") or "no acknowledgement")
+            btn = cmd.args.get("button", "left")
+            wire_line = f"{cmd.verb} mouse" + (f" {btn}" if btn != "left" else "")
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
-            seq=frame.seq,
-            frame_seq=frame.seq,
+            line=wire_line,
+            seq=send_seq,
+            frame_seq=send_seq,
             mode=s.mode,
         )
         if point := target(cmd, frame):
@@ -209,6 +260,10 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif cmd.verb in OS_VERBS or error == "open_not_found":
+                # Recoverable OS failure (e.g. desktop app not installed): let the
+                # planner see the feedback and try a web fallback next turn.
+                pass
             else:
                 self.killswitch.trigger("command failed or denied")
 

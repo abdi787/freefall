@@ -349,3 +349,70 @@ def test_make_backend_specs():
         assert "unknown live provider" in str(exc)
     else:
         raise AssertionError
+
+
+def test_router_text_only_hud_and_repeat_loop_guard(monkeypatch):
+    from freefall.brain.loop import format_ax_elements, mark_last_click
+    from freefall.commands import Command, parse_line
+    from freefall.decide.fake import FakeDecider
+    from freefall.live.agent import ROUTER_TOOLS, LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.resolve import Resolver, match_ax
+    from freefall.providers.fake import FakeProvider
+    from freefall.server.session import Session
+
+    # hold mouse X Y + AX short-token / bidi filtering + crosshair
+    hm = parse_line("hold mouse 807 822", width=1000, height=1000)
+    assert isinstance(hm, Command) and hm.verb == "hold" and hm.args["x"] == 807 and hm.args["y"] == 822
+    assert match_ax("H input", [{"role": "AXTab", "title": "Home / X", "x": 10, "y": 10, "w": 100, "h": 30}]) is None
+    frame = Frame(jpeg(640, 400), 640, 400, 0.0)
+    ax_str = format_ax_elements(
+        [{"role": "AXButton", "title": "\u200eSend\u200f", "x": 100, "y": 100, "w": 80, "h": 30}],
+        frame,
+        "click send",
+        "norm1000",
+    )
+    assert ax_str and 'Btn "Send"' in ax_str
+    marked = mark_last_click(frame, (120, 120))
+    assert marked.jpeg != frame.jpeg
+
+    s = Session(Config(provider="gemini:gemini-3.5-flash-lite", decider="local", live_mute=True, live_planner_router=True))
+    s.ring.push(frame, seq=1)
+    emitted, media_sent = [], []
+
+    async def fake_emit(kind, **data):
+        emitted.append((kind, data))
+
+    async def fake_emit_media(kind, payload):
+        media_sent.append((kind, payload))
+
+    s.emit = fake_emit
+    s.emit_media = fake_emit_media
+    planner = FakeProvider(script=['wait 10\ndone "Drew red circle"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    backend = FakeLiveBackend([])
+    a = LiveAgent(s, backend, Resolver(None, None, lambda: s.ring.newest()), FakeDecider())
+
+    async def run():
+        await a.start()
+        assert set(backend.tools) == {t.name for t in ROUTER_TOOLS}
+        # live_mute blocks TTS audio_out while keeping agent text in the HUD bubble
+        await a._on_event(LiveEvent("audio_out", audio=b"\x00\x01" * 16))
+        assert not media_sent
+        await a._on_event(LiveEvent("transcript_out", text="Figma is open."))
+        assert any(k == "live.transcript" and d.get("role") == "agent" and "Figma" in d.get("text", "") for k, d in emitted)
+        # Repeat-loop guard: 1 tool per user turn
+        await a._on_event(LiveEvent("transcript_in", text="Draw a red circle", final=True))
+        await a._tool(LiveEvent("tool_call", call_id="c1", name="run_task", args={"goal": "Draw a red circle"}))
+        await a._tool(LiveEvent("tool_call", call_id="c2", name="run_task", args={"goal": "Draw a red circle"}))
+        assert len(backend.results) == 2 and backend.results[1][1].get("already_handled") is True
+        if s.job is not None:
+            await s.job
+        await asyncio.gather(*list(a.tasks), return_exceptions=True)
+        await a.close()
+
+    asyncio.run(run())
+    says = [d["text"] for k, d in emitted if k == "say"]
+    assert any("Draw a red circle" in t for t in says)
+    assert any(t.startswith("✓ ") for t in says)

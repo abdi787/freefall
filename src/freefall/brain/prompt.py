@@ -5,7 +5,14 @@ import sys
 
 from ..types import Frame
 
-_MAC_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it works in every mode); never use Spotlight (cmd+space) or cmd+tab for that.
+_MAC_SHORTCUTS = """- To launch or switch to an app, write open "App Name" or open_app "App Name" (never use Spotlight cmd+space or cmd+tab). Also available on macOS: close_app "Name", open_url "https://...", volume "up|down|mute|unmute|0..100" (never press F11/F12), media "pause|play|toggle|next|previous".
+- USE EXACT `UI elements` COORDS FIRST: when `UI elements` lists your target button, input, chat, or text, click its exact listed `X Y` directly — do NOT eyeball!
+- CHECK THE MAGENTA CROSSHAIR: on turns after a click, a magenta crosshair marks where your previous click landed. If it missed, offset directly from the crosshair — never click the same spot twice in a row.
+- CHECK CONFIRMED COMMANDS BEFORE ACTING: if your previous turn already succeeded (e.g. opened a tab or results are visible), emit done "summary" immediately — never repeat a completed action.
+- ZERO WASTED WAITS: never put wait after a plain click, type, or press return. Only use wait for hold mouse X Y durations or wait 800 right after open_url.
+- NEVER GIVE UP: if open_app / open fails (e.g. desktop Figma not installed), immediately call open_url "https://www.figma.com" + wait 800 next turn; if a new project is blocked, double-click an existing project.
+- Figma: double-click project card + wait 800; on canvas press o (circle) / r / f + drag X1 Y1 X2 Y2 then END TURN; next turn if multiple items are selected click your Ellipse in Layers, scroll right panel if Fill is hidden, double-click Fill hex (avoid cmd+a on canvas), type "FF0000", press return.
+- Finder: double X Y or press cmd+o (never Return — Return renames).
 - Prefer keyboard shortcuts: cmd+l focuses a browser address bar, cmd+t opens a new tab.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
 _WINDOWS_SHORTCUTS = """- To launch or switch to an app, write open "App Name".

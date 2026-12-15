@@ -37,18 +37,23 @@ INK_VERBS = {"circle", "arrow", "highlight", "clear"}
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
     "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open", "ink",
+    "open_app", "close_app", "open_url", "volume", "media",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
     "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
     "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
     "finish": "done", "write": "type",
+    "open_file": "open_url", "set_volume": "volume", "media_control": "media",
 }
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | ELEMENT_VERBS
+MUTATING = {
+    "click", "double", "drag", "type", "press", "hold", "scroll", "open",
+    "open_app", "close_app", "open_url", "volume", "media",
+} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
 # (el_point) and ink only draw on the client's overlay.
@@ -61,7 +66,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "open_app", "close_app", "open_url", "volume", "media"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
@@ -180,8 +185,9 @@ def _clean(line: str) -> str:
     s = line.translate(_SMART).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
-    # click(10, 20) / click 10,20 -> click 10 20
+    # click(10, 20) / click [10, 20] / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    s = re.sub(r"\[\s*(-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)+)\s*\]", r"\1", s)
     return s
 
 
@@ -374,8 +380,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if _unterminated_quote(rest):
             return bad("unterminated quoted string")
         text = _unquote(rest)
-        if verb in {"type"} and not text:
-            return bad("type needs text")
+        if verb in {"type", "open_app", "close_app", "open_url", "volume", "media"} and not text:
+            return bad(f"{verb} needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
@@ -423,9 +429,19 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
 
     if verb == "scroll":
-        v = _nums(tokens, 4)
-        if v is None:
-            return bad("scroll needs X Y DX DY")
+        if tokens and tokens[0].lower() in {"up", "down", "left", "right"}:
+            direction = tokens[0].lower()
+            xy = _nums(tokens[1:], 2)
+            if xy is None:
+                return bad("scroll needs X Y DX DY")
+            amt_v = _nums(tokens[3:], 1)
+            amt = abs(amt_v[0]) if amt_v else 300
+            dx, dy = {"down": (0, amt), "up": (0, -amt), "right": (amt, 0), "left": (-amt, 0)}[direction]
+            v = [xy[0], xy[1], dx, dy]
+        else:
+            v = _nums(tokens, 4)
+            if v is None:
+                return bad("scroll needs X Y DX DY")
         if not in_bounds(v[0], v[1]):
             return bad("scroll point outside screenshot")
         return Command("scroll", {"x": v[0], "y": v[1], "dx": v[2], "dy": v[3]}, raw, index)
@@ -450,12 +466,21 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not tokens:
             return bad(f"{verb} needs KEY")
         if tokens[0].lower() == "mouse":
-            # hold mouse [left|right|middle] / release mouse: press or release a
-            # button at the current pointer (pair with move for drags).
-            button = tokens[1].lower() if len(tokens) > 1 else "left"
-            if button not in {"left", "right", "middle"}:
-                return bad(f"unknown mouse button {tokens[1]!r}")
-            return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
+            # hold mouse [X Y] [left|right|middle] / release mouse [X Y] [button]
+            rest_toks = tokens[1:]
+            args_m: dict[str, Any] = {"key": "mouse", "button": "left", "modifier": False}
+            xy = _nums(rest_toks, 2)
+            if xy is not None:
+                if not in_bounds(*xy):
+                    return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+                args_m["x"], args_m["y"] = xy[0], xy[1]
+                rest_toks = rest_toks[2:]
+            if rest_toks:
+                button = rest_toks[0].lower()
+                if button not in {"left", "right", "middle"}:
+                    return bad(f"unknown mouse button {rest_toks[0]!r}")
+                args_m["button"] = button
+            return Command(verb, args_m, raw, index)
         key = normalize_key(tokens[0])
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
@@ -534,6 +559,10 @@ def format_command(cmd: Command) -> str:
         return f"circle {a['x']} {a['y']} {a['r']}"
     if cmd.verb == "arrow":
         return f"arrow {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if cmd.verb in {"hold", "release"} and a.get("key") == "mouse":
+        coords = f" {a['x']} {a['y']}" if "x" in a and "y" in a else ""
+        btn = f" {a['button']}" if a.get("button", "left") != "left" else ""
+        return f"{cmd.verb} mouse{coords}{btn}"
     return cmd.raw
 
 
@@ -545,7 +574,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     the two axes differently). Scroll amounts (DX DY) stay as they are, since
     the grammar defines them as an amount to scroll, not a place.
     """
-    if cmd.verb not in COORD_VERBS:
+    if cmd.verb not in COORD_VERBS and not (cmd.verb in {"hold", "release"} and "x" in cmd.args):
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
@@ -640,4 +669,5 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
-    return NORM1000 if "gemini" in model.lower() else PIXELS
+    m = model.lower()
+    return NORM1000 if ("gemini" in m or "deepseek-flash" in m) else PIXELS

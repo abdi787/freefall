@@ -23,6 +23,9 @@ VENDORS: dict[str, str] = {
     "gemini-live": "gemini_live",
     "gemini-computer-use": "gemini_computer_use",
     "openrouter": "openrouter",
+    "fireworks": "openai_compatible",
+    "groq": "openai_compatible",
+    "deepseek": "openai_compatible",
     "openai-compatible": "openai_compatible",
     "ollama": "openai_compatible",
     "lmstudio": "openai_compatible",
@@ -65,3 +68,47 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
         raise ValueError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
     return instantiate(module, "Provider", model, config, **extra)
+
+
+class FallbackProvider:
+    """Cross-vendor failover wrapper: tries providers in order on 402/412/429/502/503/504/timeout."""
+
+    supports_images = True
+    supports_audio_in = False
+
+    def __init__(self, providers: list[Provider]):
+        self.providers = list(providers)
+        self.active = self.providers[0]
+        self.name = self.active.name
+        self.coordinate_space = getattr(self.active, "coordinate_space", "pixels")
+        self.timing = getattr(self.active, "timing", StreamTiming())
+
+    async def stream(self, messages, *, images=(), tools=(), max_tokens: int = 800):
+        last_exc: Exception | None = None
+        for idx, p in enumerate(self.providers):
+            self.active = p
+            self.name = p.name
+            yielded = False
+            try:
+                async for chunk in p.stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+                    yielded = True
+                    self.timing = getattr(p, "timing", self.timing)
+                    yield chunk
+                self.timing = getattr(p, "timing", self.timing)
+                return
+            except Exception as exc:
+                last_exc = exc
+                err_s = str(exc)
+                retryable = (
+                    not yielded
+                    and idx + 1 < len(self.providers)
+                    and (
+                        isinstance(exc, TimeoutError)
+                        or any(code in err_s for code in ("HTTP 402", "HTTP 412", "HTTP 429", "HTTP 502", "HTTP 503", "HTTP 504"))
+                    )
+                )
+                if retryable:
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
