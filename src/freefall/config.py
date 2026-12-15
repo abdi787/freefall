@@ -77,6 +77,7 @@ class Config:
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
     verify_done_provider: str = ""  # optional visual decider used ONLY to verify final `done` (e.g. structured:gemini:gemini-3.5-flash-lite)
+    no_same_turn_done: bool = False  # 0-ms guard: defer `done` when paired with navigation/draw/meta-only commands in the same turn
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation

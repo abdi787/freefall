@@ -53,6 +53,7 @@ class BrainConfig:
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
     coordinate_space: str = "auto"
+    no_same_turn_done: bool = False
 
 
 @dataclass
@@ -151,12 +152,19 @@ class Brain:
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        self._turn_verbs: list[str] = []
         self.last_point = None  # PointResult of the last `point` line
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
+
+    def confirmed_real_actions(self) -> bool:
+        return any(
+            not c.startswith(("task ", "note ", "say ", "done ", "wait ")) and "(ok" in c
+            for c in self.confirmed
+        )
 
     def interrupt(self, reason: str = "user input") -> None:
         """Called from the input monitor (any thread) when the user takes over."""
@@ -463,6 +471,7 @@ class Brain:
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment)
+                self._turn_verbs.append(cmd.verb)
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
@@ -710,6 +719,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
+            self._turn_verbs = []
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -739,6 +749,23 @@ class Brain:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
             if self._done_summary is not None:
+                # Zero-latency guard: don't accept `done` in the same turn as a navigation/draw
+                # action or when the planner only emitted meta commands (`task`/`note`) with zero real actions.
+                if self.cfg.no_same_turn_done and not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    acted_verbs = [v for v in self._turn_verbs if v not in ("done", "task", "note", "say", "wait")]
+                    meta_only = (
+                        not acted_verbs
+                        and not self.confirmed_real_actions()
+                        and any(v in ("task", "note") for v in self._turn_verbs)
+                    )
+                    nav_or_draw = any(v in ("open_url", "open_app", "drag", "double") for v in acted_verbs)
+                    if meta_only or nav_or_draw:
+                        self.feedback.append(
+                            "Inspect the updated screenshot first before calling done; continue if any step remains."
+                        )
+                        self._done_summary = None
+                        await self._settle()
+                        continue
                 summary = self._done_summary
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p

@@ -46,8 +46,8 @@ async def open_app(name: str, *, dry_run: bool = False) -> dict:
         )
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         if proc.returncode == 0:
-            # Also unminimize / bring back windows hidden by Show Desktop or Cmd+M.
-            # Fail-soft: some apps or permission states may decline Apple Events.
+            # Fire-and-forget unminimize / bring-to-front so open_app returns in ~60 ms
+            # instead of blocking ~800 ms on AppleScript.
             script = (
                 "on run argv\n"
                 "try\n"
@@ -58,15 +58,19 @@ async def open_app(name: str, *, dry_run: bool = False) -> dict:
                 "end try\n"
                 "end run"
             )
-            try:
-                reopen = await asyncio.create_subprocess_exec(
-                    "osascript", "-e", script, cand,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(reopen.communicate(), timeout=1.5)
-            except Exception:
-                pass
+
+            async def _reopen(target: str) -> None:
+                try:
+                    reopen = await asyncio.create_subprocess_exec(
+                        "osascript", "-e", script, target,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(reopen.communicate(), timeout=1.5)
+                except Exception:
+                    pass
+
+            asyncio.create_task(_reopen(cand))
             return {"ok": True, "opened": cand}
         last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
     return {"ok": False, "error": last_err or f"could not open {app}"}

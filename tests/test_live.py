@@ -563,3 +563,34 @@ def test_done_verifier_rejects_premature_done_and_continues(monkeypatch):
     assert res.status == "done"
     assert res.turns == 2
     assert res.summary == "Actually red circle"
+
+
+def test_no_same_turn_done_defers_meta_and_nav_done(monkeypatch):
+    from freefall.providers.fake import FakeProvider
+    from freefall.server.session import Session
+
+    s = Session(Config(provider="gemini:gemini-3.5-flash-lite", decider="local", max_turns=4, no_same_turn_done=True))
+    s.mode = "drive"
+    s.modes = {"dry-run", "drive"}
+    s.consent = True
+    s.ring.push(Frame(jpeg(640, 400), 640, 400, 0.0), seq=1)
+
+    async def fake_open_url(path, app="", *, dry_run=False):
+        return {"ok": True, "opened": path}
+
+    monkeypatch.setattr("freefall.act.macos.open_url_or_file", fake_open_url)
+    # Turn 1: meta-only + done (deferred), Turn 2: open_url + done (deferred), Turn 3: verified done
+    planner = FakeProvider(
+        script=[
+            'task add "x"\ndone "fake"\n',
+            'open_url "https://www.figma.com"\ndone "too early"\n',
+            'done "Truly done"\n',
+        ]
+    )
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    b = s.brain(planning=True)
+    res = asyncio.run(b.run("Draw a red circle in Figma"))
+    assert res.status == "done"
+    assert res.turns == 3
+    assert res.summary == "Truly done"
