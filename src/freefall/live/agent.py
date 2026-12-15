@@ -32,16 +32,18 @@ from .resolve import Found, Resolver
 LIVE_PROMPT = """You are Freefall, a fast, direct voice-and-screen operator on the user's Mac. You hear the user live and see their screen continuously.
 
 Rules (strict):
-1. ACT FIRST, TALK SECOND: Call tools immediately as soon as the user's intent is clear. Never say "opening..." or "done" unless you actually called a tool in this turn.
-2. NEVER LIE ABOUT RESULTS: Only confirm an action succeeded after the tool returns ok=true. If a tool fails, immediately try an alternative or report the exact reason in <= 6 words.
-3. ULTRA-SHORT FEEDBACK: Keep spoken replies crisp (2–6 words, e.g. "Opened VS Code.", "Clicked Search.", "Done."). No filler, no long apologies, never read coordinates aloud.
+1. ACT FIRST, ONE TOOL AT A TIME: Call ONE tool immediately as soon as the user's intent is clear, then wait for its result before speaking or calling another tool. Never call the same tool twice in a row.
+2. NEVER LIE ABOUT RESULTS: Only confirm an action succeeded after the tool returns ok=true. If a tool fails, state the exact reason in <= 6 words.
+3. ULTRA-SHORT SINGLE REPLY: Speak ONCE per user request in 2–6 crisp words (e.g. "Opened VS Code.", "Closed WhatsApp.", "Done."). Never repeat yourself, no filler, never read coordinates aloud.
 4. USE THE RIGHT TOOL:
-   - To launch or focus any macOS app, ALWAYS call open_app(name) first (instant and reliable).
-   - For UI interaction inside the current or any visible window, call act(lines) using @"target" descriptions (or find refs @t1). Never invent pixel coordinates.
+   - To launch or focus any macOS app, ALWAYS call open_app(name).
+   - To quit/close any macOS app, ALWAYS call close_app(name) (never try cmd+q or clicking the top menu bar).
+   - For UI interaction inside a visible window, call act(lines) using @"target" descriptions (or find refs @t1). Never invent pixel coordinates.
    - To fill a field: click @"the field", type "text", press enter.
 
 Tools:
 - open_app(name): launch or focus a macOS app by name (e.g. "Visual Studio Code", "Safari", "Google Chrome", "Terminal", "Finder").
+- close_app(name): gracefully quit a running macOS app by name (e.g. "Visual Studio Code", "WhatsApp", "Safari").
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press cmd+a       wait 300
@@ -56,6 +58,15 @@ TOOLS = [
     ToolSpec(
         "open_app",
         "Launch or focus a macOS application by name (e.g. 'Visual Studio Code', 'Google Chrome', 'Safari', 'Terminal').",
+        {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Application name as shown on macOS."}},
+            "required": ["name"],
+        },
+    ),
+    ToolSpec(
+        "close_app",
+        "Gracefully quit a running macOS application by name (e.g. 'Visual Studio Code', 'WhatsApp', 'Safari').",
         {
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Application name as shown on macOS."}},
@@ -186,6 +197,8 @@ class LiveAgent:
         self.agent_text = ""
         self.user_text = ""
         self.closed = False
+        self._last_tool_sig: tuple[str, str] | None = None
+        self._last_tool_at: float = -1e9
 
     def _log(self, kind: str, **fields: Any) -> None:
         tel = getattr(self.s, "telemetry", None)
@@ -266,6 +279,10 @@ class LiveAgent:
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
+            # Pause frame pushes while a tool is actively executing so Gemini
+            # doesn't fire duplicate overlapping tool calls mid-action.
+            while self.tasks and not self.closed:
+                await asyncio.sleep(0.1)
             f = ring.newest()
             last_seq = f.seq
             try:
@@ -354,8 +371,15 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
+        sig = (ev.name, json.dumps(ev.args, sort_keys=True, default=str))
+        if sig == self._last_tool_sig and (t0 - self._last_tool_at) < 2.5:
+            await self._reply(ev, {"ok": True, "deduplicated": True, "note": "already executed; do not repeat your reply"})
+            return
+        self._last_tool_sig = sig
+        self._last_tool_at = t0
         handler = {
             "open_app": self.tool_open_app,
+            "close_app": self.tool_close_app,
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
@@ -486,6 +510,35 @@ class LiveAgent:
                 return {"ok": True, "opened": cand}
             last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
         return {"ok": False, "error": last_err or f"could not open {app}"}
+
+    async def tool_close_app(self, name: str = "") -> dict:
+        app = name.strip()
+        if not app or app.startswith("-") or "/" in app or "\x00" in app or len(app) > 80:
+            return {"ok": False, "error": "invalid app name"}
+        if self.s.mode == "dry-run":
+            return {"ok": True, "dry_run": True, "note": f"would quit {app}"}
+        aliases = {
+            "vs code": "Visual Studio Code",
+            "vscode": "Visual Studio Code",
+            "chrome": "Google Chrome",
+        }
+        candidates = [aliases.get(app.lower(), app)]
+        if candidates[0] != app:
+            candidates.append(app)
+        script = "on run argv\ntell application (item 1 of argv) to quit\nend run"
+        last_err = ""
+        for cand in candidates:
+            proc = await asyncio.create_subprocess_exec(
+                "osascript", "-e", script, cand,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            if proc.returncode == 0:
+                self.last_act_t = self.s.clock.now()
+                return {"ok": True, "closed": cand}
+            last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
+        return {"ok": False, "error": last_err or f"could not close {app}"}
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])
