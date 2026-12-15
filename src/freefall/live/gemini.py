@@ -61,7 +61,7 @@ class GeminiLiveBackend:
         silence_ms: int | None = 300,
         proactive_video: bool = False,
         thinking_level: str | None = None,
-        media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+        media_resolution: str | None = "MEDIA_RESOLUTION_MEDIUM",
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")

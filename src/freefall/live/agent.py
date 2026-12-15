@@ -158,11 +158,11 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     return math.sqrt(sum(x * x for x in a[::4]) / len(a[::4])) / 32768 > threshold
 
 
-def diff_box(prev: Image.Image | None, cur: Image.Image, threshold: int = 24) -> tuple[float, tuple[int, int, int, int] | None]:
+def diff_box(prev: Image.Image | None, cur: Image.Image, threshold: int = 12) -> tuple[float, tuple[int, int, int, int] | None]:
     """(changed fraction 0..1, bounding box in `cur` pixels) between frames."""
     if prev is None or prev.size != cur.size:
         return 1.0, (0, 0, cur.width, cur.height)
-    w = 160
+    w = 320
     h = max(1, round(cur.height * w / cur.width))
     a = prev.convert("L").resize((w, h))
     b = cur.convert("L").resize((w, h))
@@ -188,6 +188,7 @@ class LiveAgent:
         keepalive_s: float = 60.0,
         idle_gap_s: float = 3.0,
         busy_hold_s: float = 4.0,
+        heartbeat_frame_s: float = 2.0,
     ):
         self.s = session
         self.backend = backend
@@ -199,6 +200,7 @@ class LiveAgent:
         # speaks or the agent acts, one frame per `idle_gap_s` otherwise.
         self.idle_gap_s = idle_gap_s
         self.busy_hold_s = busy_hold_s
+        self.heartbeat_frame_s = heartbeat_frame_s
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -306,11 +308,12 @@ class LiveAgent:
             except Exception:
                 continue
             frac, box = diff_box(prev, img)
-            if box is None:
+            stale = (time.monotonic() - last_sent) >= self.heartbeat_frame_s
+            if box is None and not stale:
                 self.metrics.frames_skipped += 1
                 continue
             send, note = f, ""
-            if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
+            if box is not None and self.backend.prefers_crops and prev is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
@@ -439,6 +442,14 @@ class LiveAgent:
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        # Tolerate minor LLM verb/scroll quirks seen in live sessions.
+        line = re.sub(r"^pressed\s+", "press ", line, flags=re.I)
+        line = re.sub(
+            r"^(scroll\s+(?:@\"[^\"]+\"|@'[^']+'|@t\d+|\d+\s+\d+)\s+)(?:down|up)\s+",
+            r"\1",
+            line,
+            flags=re.I,
+        )
         m = REF.search(line)
         if m:
             desc = m.group(1) or m.group(2)
@@ -492,7 +503,12 @@ class LiveAgent:
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
-        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame]), 8)
+        decider = self.decider
+        if getattr(decider, "name", "") == "local" and self.s.cfg.api_key("gemini"):
+            from ..decide import get_decider
+
+            decider = get_decider("structured:gemini:gemini-3.5-flash-lite", self.s.cfg)
+        answers = await asyncio.wait_for(decider.decide([q], images=[frame]), 8)
         self.metrics.decisions += 1
         p = answers[0].probability if answers else None
         if p is None:
@@ -564,6 +580,25 @@ class LiveAgent:
             return {"ok": False, "error": "invalid path"}
         if self.s.mode == "dry-run":
             return {"ok": True, "dry_run": True, "note": f"would open {raw}"}
+
+        # 0. Support web URLs directly (e.g. "https://x.com")
+        if raw.startswith(("http://", "https://")):
+            cmd = ["open"]
+            app_name = app.strip()
+            if app_name and not app_name.startswith("-") and "/" not in app_name and "\x00" not in app_name:
+                aliases = {"chrome": "Google Chrome", "brave": "Brave Browser"}
+                cmd += ["-a", aliases.get(app_name.lower(), app_name)]
+            cmd.append(raw)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            if proc.returncode == 0:
+                self.last_act_t = self.s.clock.now()
+                return {"ok": True, "opened": raw, "app": app_name or "default"}
+            return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "open failed"}
 
         # 1. Direct path check (supports ~/)
         target: Path | None = None
