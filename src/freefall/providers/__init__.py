@@ -25,6 +25,7 @@ VENDORS: dict[str, str] = {
     "openrouter": "openrouter",
     "fireworks": "openai_compatible",
     "groq": "openai_compatible",
+    "deepseek": "openai_compatible",
     "openai-compatible": "openai_compatible",
     "ollama": "openai_compatible",
     "lmstudio": "openai_compatible",
@@ -101,7 +102,7 @@ class FallbackProvider:
                     and idx + 1 < len(self.providers)
                     and (
                         isinstance(exc, TimeoutError)
-                        or any(code in err_s for code in ("HTTP 429", "HTTP 503", "HTTP 412", "HTTP 502", "HTTP 504"))
+                        or any(code in err_s for code in ("HTTP 402", "HTTP 429", "HTTP 503", "HTTP 412", "HTTP 502", "HTTP 504"))
                     )
                 )
                 if retryable:

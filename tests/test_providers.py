@@ -215,3 +215,23 @@ def test_groq_qwen_and_cross_vendor_fallback(mock, monkeypatch):
     p = FallbackProvider([get_provider("groq:qwen/qwen3.8-27b", cfg), get_provider("gemini:gemini-3.5-flash-lite", cfg)])
     assert collect(p) == ["click 112 347\n"]
     assert len(seen) == 2 and "api.groq.com" in str(seen[0].url) and "generativelanguage.googleapis.com" in str(seen[1].url)
+
+
+def test_deepseek_flash_thinking_disabled_and_402_fallback(mock, monkeypatch):
+    from freefall.providers import FallbackProvider
+
+    def handler(request):
+        if "api.deepseek.com" in str(request.url):
+            body = json.loads(request.content)
+            assert body.get("thinking") == {"type": "disabled"}
+            assert "reasoning_effort" not in body
+            return httpx.Response(402, json={"error": {"message": "Insufficient Balance"}})
+        return sse([{"choices": [{"delta": {"content": "click 140 344\n"}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, DEEPSEEK_API_KEY="sk-test", GROQ_API_KEY="gsk-test")
+    ds = get_provider("deepseek:deepseek-flash", cfg)
+    assert ds.coordinate_space == "norm1000"
+    p = FallbackProvider([ds, get_provider("groq:qwen/qwen3.8-27b", cfg)])
+    assert collect(p) == ["click 140 344\n"]
+    assert len(seen) == 2 and "api.deepseek.com" in str(seen[0].url) and "api.groq.com" in str(seen[1].url)

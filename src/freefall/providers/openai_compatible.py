@@ -1,5 +1,5 @@
-"""OpenAI-compatible Chat Completions streaming: Fireworks, Groq, Ollama, LM Studio,
-vLLM, or any server that speaks /v1/chat/completions. OpenRouter subclasses this."""
+"""OpenAI-compatible Chat Completions streaming: DeepSeek, Fireworks, Groq, Ollama,
+LM Studio, vLLM, or any server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 from __future__ import annotations
 
 import asyncio
@@ -17,6 +17,7 @@ def build_payload(
     max_tokens: int,
     *,
     reasoning_effort: str | None = None,
+    thinking: dict | None = None,
 ) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
@@ -37,6 +38,8 @@ def build_payload(
     }
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+    if thinking is not None:
+        payload["thinking"] = thinking
     return payload
 
 
@@ -63,7 +66,9 @@ class OpenAICompatibleProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
         # Fireworks & Groq thinking VLMs (Kimi K3.1, DeepSeek V4.1, Qwen3.8/Qwen4) default
-        # to long reasoning_content unless reasoning_effort="none" is passed.
+        # to long reasoning_content unless reasoning_effort="none" is passed; DeepSeek's
+        # native API disables thinking via thinking={"type": "disabled"}.
+        is_deepseek = self.vendor == "deepseek" or "api.deepseek.com" in (base_url or "")
         if reasoning_effort == "auto":
             is_fast_reasoning = (
                 self.vendor == "fireworks"
@@ -71,8 +76,10 @@ class OpenAICompatibleProvider:
                 or (self.vendor == "groq" and "qwen" in model.lower())
             )
             self.reasoning_effort: str | None = "none" if is_fast_reasoning else None
+            self.thinking: dict | None = {"type": "disabled"} if is_deepseek else None
         else:
             self.reasoning_effort = reasoning_effort if isinstance(reasoning_effort, str) else None
+            self.thinking = None
         self.fallback_models = [m for m in fallback_models if m and m != model]
         # One endpoint, many vendors' models: Gemini models (e.g. OpenRouter's
         # google/gemini-*) point on a 0-1000 grid, the rest in pixels.
@@ -92,6 +99,7 @@ class OpenAICompatibleProvider:
         *,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        thinking: dict | None = None,
     ) -> dict:
         return build_payload(
             model or self.model,
@@ -99,6 +107,7 @@ class OpenAICompatibleProvider:
             images,
             max_tokens,
             reasoning_effort=reasoning_effort,
+            thinking=thinking,
         )
 
     async def stream(
@@ -114,6 +123,7 @@ class OpenAICompatibleProvider:
         candidates = [self.model, *self.fallback_models]
         idx = 0
         effort = self.reasoning_effort
+        thinking = self.thinking
         retried_backoff = False
         while True:
             cur_model = candidates[idx]
@@ -123,7 +133,14 @@ class OpenAICompatibleProvider:
                 async for ev in sse_json(
                     f"{self.base_url}/chat/completions",
                     headers=self.headers(),
-                    payload=self.payload(messages, images, max_tokens, model=cur_model, reasoning_effort=effort),
+                    payload=self.payload(
+                        messages,
+                        images,
+                        max_tokens,
+                        model=cur_model,
+                        reasoning_effort=effort,
+                        thinking=thinking,
+                    ),
                     timing=self.timing,
                     base_url=self.base_url,
                 ):
@@ -143,10 +160,12 @@ class OpenAICompatibleProvider:
                         self.timing.output_tokens = usage.get("completion_tokens")
             except ProviderError as exc:
                 err_s = str(exc)
-                if effort is not None and not yielded and "HTTP 400" in err_s:
+                if (effort is not None or thinking is not None) and not yielded and "HTTP 400" in err_s:
                     effort = None
+                    thinking = None
                     if idx == 0:
                         self.reasoning_effort = None
+                        self.thinking = None
                     continue
                 if not yielded and ("HTTP 429" in err_s or "HTTP 503" in err_s):
                     if idx + 1 < len(candidates):
