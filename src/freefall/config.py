@@ -78,6 +78,8 @@ class Config:
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
     verify_done_provider: str = ""  # optional visual decider used ONLY to verify final `done` (e.g. structured:gemini:gemini-3.5-flash-lite)
     no_same_turn_done: bool = False  # 0-ms guard: defer `done` when paired with navigation/draw/meta-only commands in the same turn
+    stale_target_s: float = 1.5  # <= 0 disables pixel stale_target drops (for animated games & multi-shape batches)
+    fallback_models: list[str] = field(default_factory=list)  # fallback model names tried on HTTP 429/503
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation

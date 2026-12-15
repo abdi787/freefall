@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 from ..act import macos as macos_act
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
@@ -25,9 +25,9 @@ def target(cmd, frame):
     )
 
 
-def stale(cmd, frame, latest, now):
+def stale(cmd, frame, latest, now, *, max_age_s=1.5, min_diff=0.0):
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if max_age_s <= 0 or not point or latest is frame or now - frame.t <= max_age_s:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
@@ -39,13 +39,19 @@ def stale(cmd, frame, latest, now):
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
+    box = (
+        max(0, min(x, u) - 8),
+        max(0, min(y, v) - 8),
+        min(frame.width, max(x, u) + 9),
+        min(frame.height, max(y, v) + 9),
+    )
 
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
-
-    return pixels(frame) != pixels(latest)
+    with Image.open(BytesIO(frame.jpeg)) as im_a, Image.open(BytesIO(latest.jpeg)) as im_b:
+        ca, cb = im_a.crop(box), im_b.crop(box)
+        if min_diff <= 0:
+            return ca.tobytes() != cb.tobytes()
+        diff = ImageChops.difference(ca.convert("L"), cb.convert("L"))
+        return ImageStat.Stat(diff).mean[0] >= min_diff
 
 
 class WireGate(SafetyGate):
@@ -150,17 +156,23 @@ class WireSink(Executor):
         if s.local:
             return await super().execute(cmd, frame)
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        max_age = getattr(s.cfg, "stale_target_s", 1.5)
+        latest = s.ring.newest()
+        if max_age > 0 and stale(cmd, frame, latest, s.clock.now(), max_age_s=max_age):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit(
                 "ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200
             )
+        # When stale checks are disabled (`stale_target_s <= 0`), tag commands with the
+        # newest frame_seq so the client's 1.5 s FrameHistory doesn't false-reject
+        # multi-shape batches or animated game buttons.
+        wire_frame_seq = (latest.seq if latest is not None else frame.seq) if max_age <= 0 else frame.seq
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,
             seq=frame.seq,
-            frame_seq=frame.seq,
+            frame_seq=wire_frame_seq,
             mode=s.mode,
         )
         if point := target(cmd, frame):

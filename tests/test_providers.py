@@ -139,6 +139,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
 
     assert default_thinking("gemini-2.5-flash") == {"thinkingBudget": 0}
     assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
+    assert default_thinking("gemini-3.5-flash") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-3.8-flash") is None
     assert default_thinking("gemini-3-pro") is None
     assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
@@ -153,3 +154,23 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["wait 1\n"]
     assert len(seen) == 2 and p.thinking is None
+
+
+def test_gemini_429_503_fallback(mock, monkeypatch):
+    def handler(request):
+        if "gemini-3.5-flash-lite" in str(request.url):
+            return httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+        if "gemini-3.5-flash:" in str(request.url):
+            return httpx.Response(503, json={"error": {"message": "High demand"}})
+        return sse([{"candidates": [{"content": {"parts": [{"text": "click 10 20\n"}]}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, GEMINI_API_KEY="g")
+    cfg.fallback_models = ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+    p = get_provider("gemini:gemini-3.5-flash-lite", cfg)
+    assert collect(p) == ["click 10 20\n"]
+    assert [str(r.url).split("/models/")[1].split(":")[0] for r in seen] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+    ]

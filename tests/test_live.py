@@ -594,3 +594,21 @@ def test_no_same_turn_done_defers_meta_and_nav_done(monkeypatch):
     assert res.status == "done"
     assert res.turns == 3
     assert res.summary == "Truly done"
+
+
+def test_stale_disabled_for_animated_and_multishape_turns():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import stale
+
+    def solid(rgb):
+        buf = BytesIO()
+        Image.new("RGB", (100, 100), rgb).save(buf, "JPEG")
+        return buf.getvalue()
+
+    f1 = Frame(solid((10, 10, 10)), 100, 100, 1.0, seq=1)
+    f2 = Frame(solid((240, 20, 20)), 100, 100, 5.0, seq=2)
+    cmd = parse_line("click 50 50")
+    assert stale(cmd, f1, f2, 5.0, max_age_s=1.5)
+    assert not stale(cmd, f1, f2, 5.0, max_age_s=0.0)
