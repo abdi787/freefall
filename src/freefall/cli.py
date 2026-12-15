@@ -844,6 +844,7 @@ def build_parser() -> argparse.ArgumentParser:
         serve.add_argument("--" + key)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument("--parent-pid", type=int, help="exit cleanly when this parent process exits")
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
@@ -896,6 +897,25 @@ def exit_with_app(stdin=None) -> None:
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
 
 
+def exit_with_parent_pid(parent_pid: int) -> None:
+    """Exit cleanly if the launching parent process dies (legacy --parent-pid flag)."""
+    import signal
+    import threading
+
+    def watch():
+        while True:
+            time.sleep(1.5)
+            try:
+                os.kill(parent_pid, 0)
+            except ProcessLookupError:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            except PermissionError:
+                pass
+
+    threading.Thread(target=watch, name="exit-with-parent-pid", daemon=True).start()
+
+
 def cmd_serve(args):
     from .server import serve
 
@@ -906,6 +926,8 @@ def cmd_serve(args):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
+    if getattr(args, "parent_pid", None):
+        exit_with_parent_pid(int(args.parent_pid))
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
