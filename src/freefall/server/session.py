@@ -380,8 +380,21 @@ class Session:
                 done_verifier = None
         sink = WireSink(self, scripted=planning and scripted(spec))
         sink.held.keys = list(self.state.get("held", []))
+        primary = get_provider(spec, cfg)
+        if planning and provider is None and getattr(cfg, "fallback_providers", None):
+            from ..providers import FallbackProvider
+
+            chain = [primary]
+            for alt_spec in cfg.fallback_providers:
+                if alt_spec and alt_spec != spec:
+                    try:
+                        chain.append(get_provider(alt_spec, cfg))
+                    except Exception:
+                        pass
+            if len(chain) > 1:
+                primary = FallbackProvider(chain)
         b = SessionBrain(
-            provider=get_provider(spec, cfg),
+            provider=primary,
             decider=decision,
             done_verifier=done_verifier,
             ax_query=(self.ax_query if planning and "ax.query" in self.capabilities else None),

@@ -191,3 +191,27 @@ def test_fireworks_reasoning_none_and_failover(mock, monkeypatch):
     assert p.coordinate_space == "pixels"
     assert collect(p) == ["click 112 217\n"]
     assert len(seen) == 2
+
+
+def test_groq_qwen_and_cross_vendor_fallback(mock, monkeypatch):
+    from freefall.commands import Command, parse_line
+    from freefall.providers import FallbackProvider
+
+    # Bracketed coords and `scroll down [x, y]` from Qwen3.8 parse cleanly
+    c1 = parse_line("click [112, 347]")
+    c2 = parse_line("scroll down [898, 555]")
+    assert isinstance(c1, Command) and c1.verb == "click" and c1.args["x"] == 112 and c1.args["y"] == 347
+    assert isinstance(c2, Command) and c2.verb == "scroll" and c2.args["x"] == 898 and c2.args["dy"] == 300
+
+    def handler(request):
+        if "api.groq.com" in str(request.url):
+            body = json.loads(request.content)
+            assert body.get("reasoning_effort") == "none"
+            return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+        return sse([{"candidates": [{"content": {"parts": [{"text": "click 112 347\n"}]}}]}])
+
+    seen = mock(handler)
+    cfg = cfg_with(monkeypatch, GROQ_API_KEY="gsk-test", GEMINI_API_KEY="g-test")
+    p = FallbackProvider([get_provider("groq:qwen/qwen3.8-27b", cfg), get_provider("gemini:gemini-3.5-flash-lite", cfg)])
+    assert collect(p) == ["click 112 347\n"]
+    assert len(seen) == 2 and "api.groq.com" in str(seen[0].url) and "generativelanguage.googleapis.com" in str(seen[1].url)

@@ -98,8 +98,9 @@ def _clean(line: str) -> str:
     s = line.translate(_SMART).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
-    # click(10, 20) / click 10,20 -> click 10 20
+    # click(10, 20) / click [10, 20] / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    s = re.sub(r"\[\s*(-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)+)\s*\]", r"\1", s)
     return s
 
 
@@ -197,6 +198,14 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
 
     if verb == "scroll":
+        if tokens and tokens[0].lower() in {"down", "up"}:
+            direction = tokens[0].lower()
+            xy = _nums(tokens[1:], 2)
+            if xy is not None:
+                if not in_bounds(xy[0], xy[1]):
+                    return bad("scroll point outside screenshot")
+                dy = 300 if direction == "down" else -300
+                return Command("scroll", {"x": xy[0], "y": xy[1], "dx": 0, "dy": dy}, raw, index)
         v = _nums(tokens, 4)
         if v is None:
             return bad("scroll needs X Y DX DY")

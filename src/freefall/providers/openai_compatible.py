@@ -62,11 +62,15 @@ class OpenAICompatibleProvider:
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
-        # Fireworks thinking VLMs (Kimi K3.1, DeepSeek V4.1, Qwen4) default to long
-        # reasoning_content unless reasoning_effort="none" is passed.
+        # Fireworks & Groq thinking VLMs (Kimi K3.1, DeepSeek V4.1, Qwen3.8/Qwen4) default
+        # to long reasoning_content unless reasoning_effort="none" is passed.
         if reasoning_effort == "auto":
-            is_fireworks = self.vendor == "fireworks" or "fireworks.ai" in (base_url or "")
-            self.reasoning_effort: str | None = "none" if is_fireworks else None
+            is_fast_reasoning = (
+                self.vendor == "fireworks"
+                or "fireworks.ai" in (base_url or "")
+                or (self.vendor == "groq" and "qwen" in model.lower())
+            )
+            self.reasoning_effort: str | None = "none" if is_fast_reasoning else None
         else:
             self.reasoning_effort = reasoning_effort if isinstance(reasoning_effort, str) else None
         self.fallback_models = [m for m in fallback_models if m and m != model]

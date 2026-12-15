@@ -45,6 +45,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
     "fireworks": ["FIREWORKS_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
+    "groq": ["GROQ_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
@@ -59,6 +60,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "fireworks": "https://api.fireworks.ai/inference/v1",
+    "groq": "https://api.groq.com/openai/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -105,7 +107,8 @@ class Config:
     verify_done_provider: str = ""  # optional visual decider used ONLY to verify final `done` (e.g. structured:gemini:gemini-3.5-flash-lite)
     no_same_turn_done: bool = False  # 0-ms guard: defer `done` when paired with navigation/draw/meta-only commands in the same turn
     stale_target_s: float = 1.5  # <= 0 disables pixel stale_target drops (for animated games & multi-shape batches)
-    fallback_models: list[str] = field(default_factory=list)  # fallback model names tried on HTTP 429/503
+    fallback_models: list[str] = field(default_factory=list)  # same-vendor fallback model names tried on HTTP 429/503
+    fallback_providers: list[str] = field(default_factory=list)  # cross-vendor fallback provider specs (e.g. ["gemini:gemini-3.5-flash-lite"])
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
