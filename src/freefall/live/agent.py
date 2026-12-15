@@ -139,6 +139,42 @@ TOOLS = [
     ),
 ]
 
+ROUTER_PROMPT = """You are Freefall's silent, hands-free voice command router on macOS. You listen continuously and trigger the right tool IMMEDIATELY without speaking.
+
+Strict rules:
+1. SILENT EXECUTION: NEVER chat, explain, or narrate. Call ONE tool immediately and stay silent.
+2. ROUTE ALL REAL TASKS TO run_task(goal): For ANY request that involves clicking, typing, searching, drawing, editing, playing a specific song/video, navigating a website/app, or more than 1 step (e.g. "draw a red circle in Figma", "make it 1000 by 1000", "play the 6th song of Tyler's 2017 album", "find Theo's YouTube channel"), IMMEDIATELY call run_task(goal) with the complete, crisp goal in clear English (preserving exact filenames, song titles, app names, or quoted text).
+3. INSTANT STOP: If the user says "stop", "cancel", "abort", "стой", "хватит", or "тоқта", IMMEDIATELY call stop_task().
+4. FAST 1-STEP OS REFLEXES ONLY when the ENTIRE request is literally ONE trivial OS action:
+   - open_app(name): ONLY when the user ONLY wants to launch/focus an app (e.g. "open Spotify", "open Terminal").
+   - close_app(name): ONLY when the user ONLY wants to quit an app (e.g. "close Spotify").
+   - open_file(path, app): ONLY when the user ONLY wants to open one file/folder/URL (e.g. "open YouTube", "open Downloads").
+   - set_volume(action): ONLY Mac volume ("up", "down", "mute", "unmute", or "0".."100").
+5. IGNORE AMBIENT NOISE: Ignore song lyrics, YouTube videos, or random background speech not directed at the computer. Never call the same tool twice in a row."""
+
+ROUTER_TOOLS = [
+    ToolSpec(
+        "run_task",
+        "Run any multi-step, UI, browser, Figma, Spotify, YouTube, search, or file-editing goal autonomously until visually complete.",
+        {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Complete, self-contained description of what the user wants done."},
+            },
+            "required": ["goal"],
+        },
+    ),
+    ToolSpec(
+        "stop_task",
+        "Immediately stop/cancel the currently running autonomous task.",
+        {"type": "object", "properties": {}},
+    ),
+    TOOLS[0],  # open_app
+    TOOLS[1],  # close_app
+    TOOLS[2],  # open_file
+    TOOLS[3],  # set_volume
+]
+
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 RAW_TOLERANCE_PX = 16
 
@@ -231,6 +267,8 @@ class LiveAgent:
         self._last_tool_at: float = -1e9
         self._last_tool_done_at: float = -1e9
         self._recent_urls: list[float] = []
+        self._last_goal: tuple[str, float] = ("", -1e9)
+        self.router_mode: bool = bool(getattr(session.cfg, "live_planner_router", False))
 
     def _log(self, kind: str, **fields: Any) -> None:
         tel = getattr(self.s, "telemetry", None)
@@ -239,7 +277,8 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        prompt, tools = (ROUTER_PROMPT, ROUTER_TOOLS) if self.router_mode else (LIVE_PROMPT, TOOLS)
+        await self.backend.connect(prompt, tools)
         self.metrics.started_t = self.s.clock.now()
         self._log("live_start", provider=self.backend.name, mode=self.s.mode, target_app=self.s.target_app)
         self.loops = [
@@ -311,9 +350,9 @@ class LiveAgent:
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
-            # Pause frame pushes while a tool is actively executing so Gemini
-            # doesn't fire duplicate overlapping tool calls mid-action.
-            while self.tasks and not self.closed:
+            # Pause frame pushes while a tool or delegated planner task is running
+            # so Gemini doesn't fire duplicate overlapping calls mid-action.
+            while (self.tasks or (self.s.job is not None and not self.s.job.done())) and not self.closed:
                 await asyncio.sleep(0.1)
             f = ring.newest()
             last_seq = f.seq
@@ -372,7 +411,8 @@ class LiveAgent:
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
-            await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
+            if not (self.router_mode and getattr(s.cfg, "live_mute", False)):
+                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if not getattr(s.cfg, "live_mute", False):
                 await s.emit_media(3, ev.audio)
@@ -393,7 +433,8 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 self._log("live_agent", text=self.agent_text[-400:])
-                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                if not (self.router_mode and getattr(s.cfg, "live_mute", False)):
+                    await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
@@ -414,6 +455,8 @@ class LiveAgent:
         self._last_tool_sig = sig
         self._last_tool_at = t0
         handler = {
+            "run_task": self.tool_run_task,
+            "stop_task": self.tool_stop_task,
             "open_app": self.tool_open_app,
             "close_app": self.tool_close_app,
             "open_file": self.tool_open_file,
@@ -609,6 +652,37 @@ class LiveAgent:
         await self.s.emit("say", text=text[:300])
         return {"ok": True}
 
+    async def tool_run_task(self, goal: str = "") -> dict:
+        text = goal.strip()
+        if not text:
+            return {"ok": False, "error": "run_task needs goal"}
+        s = self.s
+        now = s.clock.now()
+        norm = re.sub(r"\s+", " ", text.lower())
+        if norm == self._last_goal[0] and (now - self._last_goal[1]) < 5.0:
+            return {"ok": True, "deduplicated": True, "note": "already running; stay silent"}
+        self._last_goal = (norm, now)
+        if s.job is not None and not s.job.done():
+            await s.stop(notify=False, cancel_live=False)
+            if s.ring.newest() is not None:
+                s.fresh_after = None
+        try:
+            t = await s.start(text)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        await s.emit("say", text=f"→ {text[:100]}")
+        watcher = asyncio.create_task(self._watch_delegate(t["task_id"], s.job, silent=bool(getattr(s.cfg, "live_mute", False))))
+        self.tasks.add(watcher)
+        watcher.add_done_callback(self.tasks.discard)
+        return {"ok": True, "task_id": t["task_id"], "state": t["state"], "note": "autonomous planner running silently; do not speak"}
+
+    async def tool_stop_task(self) -> dict:
+        await self.s.stop(notify=False, cancel_live=False)
+        await self.s.publish_tasks()
+        await self.s.emit("say", text="Stopped")
+        await self.s.label("Listening")
+        return {"ok": True, "stopped": True}
+
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s
         if op == "delegate":
@@ -618,7 +692,7 @@ class LiveAgent:
                 t = await s.start(text)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
-            watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
+            watcher = asyncio.create_task(self._watch_delegate(t["task_id"], s.job, silent=bool(getattr(s.cfg, "live_mute", False))))
             self.tasks.add(watcher)
             watcher.add_done_callback(self.tasks.discard)
             return {"ok": True, "task_id": t["task_id"], "state": t["state"], "note": "the planner is working; you will get a note when it ends"}
@@ -627,16 +701,23 @@ class LiveAgent:
             await s.publish_tasks()
             return {"ok": True, "task_id": t.id}
         if op == "stop":
-            await s.stop()
+            await s.stop(cancel_live=False)
             return {"ok": True}
         return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.list()][-8:]}
 
-    async def _watch_delegate(self, task_id: int) -> None:
-        job = self.s.job
+    async def _watch_delegate(self, task_id: int, job=None, *, silent: bool = False) -> None:
+        if job is None:
+            job = self.s.job
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
+        if self.s.current is not None and self.s.current != task_id:
+            return
         d = self.s.describe(self.s.tasks.get(task_id))
-        note = (d.get("notes") or [""])[-1]
+        note = (d.get("notes") or [d["state"]])[-1]
+        if silent:
+            prefix = "✓ " if d["state"] == "done" else "⚠ "
+            await self.s.emit("say", text=f"{prefix}{note}"[:160])
+            return
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
 
     # ----------------------------------------------------------------- report

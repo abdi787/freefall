@@ -107,6 +107,7 @@ class Config:
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
     live_mute: bool = False  # suppress live agent voice output (act silently)
+    live_planner_router: bool = False  # live listens continuously & routes complex goals to the autonomous planner
 
     # storage
     runs_dir: str = "runs"

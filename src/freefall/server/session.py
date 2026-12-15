@@ -153,6 +153,19 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
+        if not self.local and self.cfg.provider.startswith("gemini") and self.cfg.api_key("gemini"):
+            asyncio.create_task(self._warm_gemini_tls())
+
+    async def _warm_gemini_tls(self):
+        """Pre-establish pooled HTTPS connection so planner turn 1 skips cold TLS handshake."""
+        try:
+            from ..providers._http import client
+
+            base = self.cfg.base_url("gemini")
+            if base:
+                await client(base).head(base, timeout=3.0)
+        except Exception:
+            pass
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -281,6 +294,13 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                if self.telemetry:
+                    self.telemetry.event(
+                        "nack",
+                        scope=d.get("scope"),
+                        cmd_ids=d.get("cmd_ids"),
+                        released=d.get("released"),
+                    )
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
@@ -410,6 +430,16 @@ class Session:
                 await self.fresh()
                 result = await b.run(t.title)
             self.tasks.note(result.summary or result.status, t.id)
+            if self.telemetry:
+                self.telemetry.event(
+                    "task_done",
+                    task_id=t.id,
+                    status=result.status,
+                    summary=result.summary[:300],
+                    turns=result.turns,
+                    commands=result.commands,
+                    error=result.error[:300] if result.error else None,
+                )
             if result.status != "done":
                 self.stopped.add(t.id)
                 await self.emit(
@@ -417,8 +447,14 @@ class Session:
                     code=result.status,
                     message="Task ended without verification",
                 )
-        except Exception:
+        except asyncio.CancelledError:
+            if self.telemetry:
+                self.telemetry.event("task_cancelled", task_id=t.id)
+            raise
+        except Exception as exc:
             self.stopped.add(t.id)
+            if self.telemetry:
+                self.telemetry.event("task_error", task_id=t.id, error=f"{type(exc).__name__}: {exc}"[:300])
             await self.emit("error", code="task", message="Task failed")
         self.tasks.done(t.id)
         self.current = None
@@ -503,10 +539,10 @@ class Session:
         finally:
             await self.label("Listening")
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, cancel_live=True):
         self.stopping = True
         self.audio.clear()
-        if self.live is not None:
+        if cancel_live and self.live is not None:
             self.live.cancel_tools()
         self.fresh_after = self.clock.now()
         for job in (self.transcription, self.job):

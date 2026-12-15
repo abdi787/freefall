@@ -450,3 +450,47 @@ def test_planner_recovers_when_open_app_fails(monkeypatch):
     assert res.status == "done"
     assert opened_urls == ["https://www.figma.com"]
     assert not b.killswitch.stopped
+
+
+def test_live_planner_router_mode_and_python_wait(monkeypatch):
+    from freefall.decide.fake import FakeDecider
+    from freefall.live.agent import ROUTER_TOOLS, LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.resolve import Resolver
+    from freefall.providers.fake import FakeProvider
+    from freefall.server.session import Session
+
+    s = Session(Config(provider="gemini:gemini-3.5-flash-lite", decider="local", live_mute=True, live_planner_router=True))
+    s.ring.push(Frame(jpeg(640, 400), 640, 400, 0.0), seq=1)
+    emitted = []
+
+    async def fake_emit(kind, **data):
+        emitted.append((kind, data))
+
+    s.emit = fake_emit
+    planner = FakeProvider(script=['wait 10\ndone "Drew red circle"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    backend = FakeLiveBackend([])
+    a = LiveAgent(s, backend, Resolver(None, None, lambda: s.ring.newest()), FakeDecider())
+
+    async def run():
+        await a.start()
+        assert set(backend.tools) == {t.name for t in ROUTER_TOOLS}
+        # Agent transcript chatter is suppressed in muted router mode
+        await a._on_event(LiveEvent("transcript_out", text="Sure!"))
+        assert not any(k == "live.transcript" and d.get("role") == "agent" for k, d in emitted)
+        res = await a.tool_run_task("Draw a red circle in Figma")
+        assert res["ok"]
+        # Deduplicate immediate repeat
+        dup = await a.tool_run_task("Draw a red circle in Figma")
+        assert dup.get("deduplicated") is True
+        if s.job is not None:
+            await s.job
+        await asyncio.gather(*list(a.tasks), return_exceptions=True)
+        await a.close()
+
+    asyncio.run(run())
+    says = [d["text"] for k, d in emitted if k == "say"]
+    assert any("Draw a red circle in Figma" in t for t in says)
+    assert any(t.startswith("✓ ") for t in says)

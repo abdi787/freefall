@@ -35,7 +35,8 @@ How to work (fast, silent, relentless):
 - WORK SILENTLY: do NOT waste lines on say during normal work. Only use say if you hit a hard blocker like a login/CAPTCHA/payment wall.
 - BATCH CONFIDENT STEPS (up to 6 lines per turn) for speed: e.g. click an input, press cmd+a, type "value", press return — then stop to observe the new screenshot. End the turn right after actions that load a new screen/page/app.
 - DESIGN & WEB TIPS:
-  - In Figma / web design tools: press o (circle/ellipse), r (rectangle), f (frame), then drag X1 Y1 X2 Y2 on the canvas to draw it. To change color, click the Fill hex box or color swatch in the right panel, press cmd+a, type the hex (e.g. "FF0000" for red), press return.
+  - In Figma / web design tools: from the Figma dashboard, **double-click** an existing project thumbnail (single click only selects it) OR click "+ Design file" if available. Once the canvas is open, press o (circle/ellipse), r (rectangle), or f (frame), then `drag X1 Y1 X2 Y2` across an empty canvas area to draw it. To change its color to red, look at the **Fill** section in the right Design panel, click the 6-digit hex code box (e.g. D9D9D9), `press cmd+a`, `type "FF0000"`, `press return` (if there is no Fill yet, click the `+` next to Fill first).
+  - Never repeat the exact same click coordinates if the screen did not change — adjust coordinates or try double-click / a keyboard shortcut instead.
   - To replace a numeric field (like W or H): click the field, press cmd+a, type the number, press return.
   - In Finder: use double X Y or press cmd+o to open files (NEVER press return in Finder — Return renames!).
   - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press cmd+l (address bar), cmd+t (new tab), cmd+w (close tab), cmd+a (select all), cmd+o, cmd+s, or press cmd+shift+/ to search the Help menu.

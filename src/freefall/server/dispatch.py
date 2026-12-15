@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import uuid
 from io import BytesIO
 
@@ -125,6 +126,10 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
+        if cmd.verb == "wait":
+            if s.mode != "dry-run":
+                await asyncio.sleep(cmd.args["ms"] / 1000.0)
+            return ExecResult(cmd, posted_t=s.clock.now())
         if cmd.verb in ("open_app", "close_app", "open_url", "volume"):
             s.validate_mode(s.mode)
             dry = s.mode == "dry-run"
