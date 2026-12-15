@@ -95,7 +95,7 @@ struct PopoverView: View {
                 .foregroundStyle(P.ink)
                 .focused($askFocused)
                 .onSubmit { state.ask(state.draft) }
-            Keycap(text: "⌃Space")
+            Keycap(text: state.pushToTalkShortcut.display)
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
@@ -114,6 +114,9 @@ struct PopoverView: View {
                     .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
             }
             Spacer()
+            if let liveKey = state.toggleLiveShortcut {
+                Keycap(text: liveKey.display)
+            }
             Toggle("", isOn: Binding(get: { state.live }, set: { state.setLive($0) }))
                 .toggleStyle(.switch).controlSize(.small).labelsHidden()
                 .accessibilityLabel("Live mode")

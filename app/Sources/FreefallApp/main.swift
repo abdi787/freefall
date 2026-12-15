@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var statusItem: NSStatusItem?
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
-    var hotkey: Hotkey?
+    let hotkeys = HotkeyManager()
     var labelObserver: Any?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -41,10 +41,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.statusItem?.button?.setAccessibilityLabel(s == .idle ? "Freefall" : "Freefall, \(s.word)")
         }
 
-        hotkey = Hotkey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey),
-                        down: { [weak self] in self?.state.startListening() },
-                        up: { [weak self] in self?.state.stopListening() })
+        state.onShortcutsChanged = { [weak self] in self?.registerHotkeys() }
+        registerHotkeys()
         if !state.onboarded { show("onboarding") } else { state.connect() }
+    }
+
+    func registerHotkeys() {
+        if state.recordingShortcut {
+            hotkeys.unregisterAll()
+            return
+        }
+        var bindings: [HotkeyManager.Binding] = [
+            .init(
+                id: 1,
+                shortcut: state.pushToTalkShortcut,
+                down: { [weak self] in self?.state.startListening() },
+                up: { [weak self] in self?.state.stopListening() }
+            ),
+        ]
+        if let liveShortcut = state.toggleLiveShortcut, liveShortcut != state.pushToTalkShortcut {
+            bindings.append(
+                .init(
+                    id: 2,
+                    shortcut: liveShortcut,
+                    down: { [weak self] in
+                        guard let self else { return }
+                        self.state.setLive(!self.state.live)
+                    },
+                    up: {}
+                )
+            )
+        }
+        hotkeys.register(bindings)
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -140,30 +168,72 @@ enum StatusIcon {
     }
 }
 
-/// Global hotkey with press and release (push to talk), via Carbon.
-final class Hotkey {
-    var ref: EventHotKeyRef?
-    var handler: EventHandlerRef?
-    let down: () -> Void
-    let up: () -> Void
+/// Global hotkeys with press and release (push to talk, live toggle), via Carbon.
+final class HotkeyManager {
+    struct Binding {
+        let id: UInt32
+        let shortcut: Shortcut
+        let down: () -> Void
+        let up: () -> Void
+    }
 
-    init(keyCode: UInt32, modifiers: UInt32, down: @escaping () -> Void, up: @escaping () -> Void) {
-        self.down = down
-        self.up = up
-        var types = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
-                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
+    private static let signature = OSType(0x4646_4C4C)  // "FFLL"
+    private var refs: [EventHotKeyRef] = []
+    private var bindings: [UInt32: Binding] = [:]
+    private var handler: EventHandlerRef?
+
+    init() {
+        var types = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
         let me = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
             guard let data, let event else { return noErr }
-            let hk = Unmanaged<Hotkey>.fromOpaque(data).takeUnretainedValue()
-            if GetEventKind(event) == UInt32(kEventHotKeyPressed) { hk.down() } else { hk.up() }
+            let mgr = Unmanaged<HotkeyManager>.fromOpaque(data).takeUnretainedValue()
+            var hkID = EventHotKeyID()
+            let err = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hkID
+            )
+            guard err == noErr, let b = mgr.bindings[hkID.id] else { return noErr }
+            if GetEventKind(event) == UInt32(kEventHotKeyPressed) { b.down() } else { b.up() }
             return noErr
         }, 2, &types, me, &handler)
-        RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: OSType(0x4646_4C4C), id: 1), GetApplicationEventTarget(), 0, &ref)
+    }
+
+    func register(_ list: [Binding]) {
+        unregisterAll()
+        for b in list where b.shortcut.isValid {
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                b.shortcut.keyCode,
+                b.shortcut.modifiers,
+                EventHotKeyID(signature: Self.signature, id: b.id),
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref {
+                refs.append(ref)
+                bindings[b.id] = b
+            }
+        }
+    }
+
+    func unregisterAll() {
+        for ref in refs { UnregisterEventHotKey(ref) }
+        refs.removeAll()
+        bindings.removeAll()
     }
 
     deinit {
-        if let ref { UnregisterEventHotKey(ref) }
+        unregisterAll()
         if let handler { RemoveEventHandler(handler) }
     }
 }

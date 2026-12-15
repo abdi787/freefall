@@ -52,14 +52,49 @@ final class AppState: ObservableObject {
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
-    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
+    @Published var driveConsent: Bool {
+        didSet {
+            defaults.set(driveConsent, forKey: "driveConsent")
+            if !driveConsent && mode == .drive { mode = .background }
+            if driveConsent != oldValue, session != nil { connect() }
+        }
+    }
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky") } }
     @Published var countdown: Int { didSet { defaults.set(countdown, forKey: "countdown") } }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
-    @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
+    @Published var letModelSeeFreefall: Bool {
+        didSet {
+            defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
+            overlay.setVisibleToCapture(letModelSeeFreefall)
+            if letModelSeeFreefall != oldValue, session != nil { connect() }
+        }
+    }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
+
+    @Published var pushToTalkShortcut: Shortcut {
+        didSet {
+            if let data = pushToTalkShortcut.encoded() { defaults.set(data, forKey: "pushToTalkShortcut") }
+            if pushToTalkShortcut != oldValue { onShortcutsChanged?() }
+        }
+    }
+    @Published var toggleLiveShortcut: Shortcut? {
+        didSet {
+            if let s = toggleLiveShortcut, let data = s.encoded() {
+                defaults.set(data, forKey: "toggleLiveShortcut")
+            } else {
+                defaults.set(Data(), forKey: "toggleLiveShortcut")  // explicit cleared sentinel
+            }
+            if toggleLiveShortcut != oldValue { onShortcutsChanged?() }
+        }
+    }
+    @Published var recordingShortcut = false {
+        didSet {
+            if recordingShortcut != oldValue { onShortcutsChanged?() }
+        }
+    }
+    var onShortcutsChanged: (() -> Void)?
 
     @Published var autoStartBrain: Bool { didSet { defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
 
@@ -102,6 +137,12 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
+        pushToTalkShortcut = Shortcut.decoded(from: d.data(forKey: "pushToTalkShortcut")) ?? .defaultPushToTalk
+        if let rawLive = d.data(forKey: "toggleLiveShortcut") {
+            toggleLiveShortcut = rawLive.isEmpty ? nil : Shortcut.decoded(from: rawLive)
+        } else {
+            toggleLiveShortcut = .defaultToggleLive
+        }
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
@@ -188,6 +229,7 @@ final class AppState: ObservableObject {
         if let u = URL(string: brainURL) { cfg.brainURL = u }
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
+        cfg.confirmCountdown = Double(countdown)
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.speakLive = true
@@ -350,6 +392,16 @@ final class AppState: ObservableObject {
         demoProgress(t)
     }
 
+    func deleteTask(id: String) {
+        tasks.removeAll { $0.id == id }
+        HistoryStore.save(tasks)
+    }
+
+    func clearHistory() {
+        tasks.removeAll { $0.state != "active" }
+        HistoryStore.save(tasks)
+    }
+
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
         guard let i = tasks.firstIndex(where: { $0.state == "active" }) else { return }
         var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
@@ -457,9 +509,15 @@ final class PermissionsModel: ObservableObject {
     var timer: Timer?
 
     func poll() {
+        refresh()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
     }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+    deinit { timer?.invalidate() }
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
         accessibility = AXIsProcessTrusted()

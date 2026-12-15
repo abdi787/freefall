@@ -33,6 +33,10 @@ struct OnboardingView: View {
         .ignoresSafeArea()
         .animation(Theme.Motion.soft, value: page)
         .onAppear { perms.poll() }
+        .onDisappear { perms.stop() }
+        .onChange(of: state.listening) { _, on in
+            if on && page == .sayHi { replied = true }
+        }
         .onChange(of: granted) { _, g in
             if g, isPermissionPage {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { next() }
@@ -104,18 +108,22 @@ struct OnboardingView: View {
             tryIt
         } else if page == .sayHi {
             HStack(spacing: 8) {
-                keycap("control", "⌃", lit: state.listening)
-                Text("+").font(T.body).foregroundStyle(P.ink3)
-                keycap(nil, "space", lit: state.listening, wide: true)
+                let caps = state.pushToTalkShortcut.caps
+                ForEach(Array(caps.enumerated()), id: \.offset) { idx, cap in
+                    if idx > 0 { Text("+").font(T.body).foregroundStyle(P.ink3) }
+                    keycap(cap.small, cap.main, lit: state.listening, wide: cap.wide)
+                }
             }
             .padding(.bottom, 16)
             HStack(spacing: 10) {
-                Button(replied ? "Start using Freefall" : "Start using Freefall") {
+                Button("Start using Freefall") {
                     state.onboarded = true
                     finish()
                 }
                 .buttonStyle(PrimaryButton())
-                Button("Skip for now") { state.onboarded = true; finish() }.buttonStyle(LinkButton())
+                if !replied {
+                    Button("Skip for now") { state.onboarded = true; finish() }.buttonStyle(LinkButton())
+                }
             }
         } else {
             HStack(spacing: 10) {

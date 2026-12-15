@@ -1,5 +1,7 @@
+import AppKit
 import FreefallClient
 import FreefallCore
+import ServiceManagement
 import SwiftUI
 
 /// Settings: 700 x 520, sidebar + grouped forms.
@@ -21,7 +23,11 @@ struct SettingsView: View {
     }
 
     @ObservedObject var state: AppState
+    @StateObject var perms = PermissionsModel()
     @State var pane: Pane? = .general
+    @State var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State var loginError: String?
+    @State var shortcutNote: String?
 
     var body: some View {
         NavigationSplitView {
@@ -78,6 +84,22 @@ struct SettingsView: View {
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
                 Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle("Launch Freefall at login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { on in
+                        do {
+                            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                            loginError = nil
+                        } catch {
+                            launchAtLogin = SMAppService.mainApp.status == .enabled
+                            loginError = "Install Freefall in /Applications to enable Launch at login."
+                        }
+                    }
+                ))
+                if let loginError {
+                    Text(loginError).font(T.caption).foregroundStyle(P.hold)
+                }
             }
             safetySection
             brainSection
@@ -130,6 +152,20 @@ struct SettingsView: View {
                     }.labelsHidden().frame(width: 110)
                     TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
                         .onSubmit { state.brainSettingsChanged() }
+                }
+            }
+            LabeledContent("Live mode model") {
+                HStack(spacing: 6) {
+                    TextField("gemini-live:gemini-4-live", text: $state.liveProvider)
+                        .font(T.mono).textFieldStyle(.roundedBorder).frame(width: 210)
+                        .onSubmit { state.liveProvider = LiveProviders.forApp(state.liveProvider) }
+                    Menu {
+                        Button("Gemini 4 Live (default)") { state.liveProvider = LiveProviders.appDefault }
+                        Button("OpenAI Realtime") { state.liveProvider = "openai-realtime:gpt-realtime" }
+                    } label: {
+                        Image(systemName: "chevron.down.circle").foregroundStyle(P.ink2)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
                 }
             }
         }
@@ -202,11 +238,13 @@ struct SettingsView: View {
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Permissions")) {
-                permissionRow("Screen Recording", CGPreflightScreenCaptureAccess(), "Privacy_ScreenCapture")
-                permissionRow("Accessibility", AXIsProcessTrusted(), "Privacy_Accessibility")
-                permissionRow("Microphone", MicStreamer.permission == .authorized, "Privacy_Microphone")
+                permissionRow("Screen Recording", perms.screen, "Privacy_ScreenCapture")
+                permissionRow("Accessibility", perms.accessibility, "Privacy_Accessibility")
+                permissionRow("Microphone", perms.microphone, "Privacy_Microphone")
             }
         }
+        .onAppear { perms.poll() }
+        .onDisappear { perms.stop() }
     }
 
     func permissionRow(_ name: String, _ ok: Bool, _ pane: String) -> some View {
@@ -220,12 +258,72 @@ struct SettingsView: View {
 
     var shortcuts: some View {
         Form {
-            Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk") { Keycap(text: "⌃Space") }
+            Section(header: FormHeader("Global shortcuts")) {
+                LabeledContent("Push to talk") {
+                    HStack(spacing: 8) {
+                        ShortcutRecorder(
+                            shortcut: Binding(
+                                get: { state.pushToTalkShortcut },
+                                set: { next in
+                                    guard let next else { return }
+                                    if next == state.toggleLiveShortcut {
+                                        shortcutNote = "Already assigned to Toggle Live mode."
+                                        return
+                                    }
+                                    shortcutNote = nil
+                                    state.pushToTalkShortcut = next
+                                }
+                            ),
+                            allowClear: false,
+                            onRecordingChange: { state.recordingShortcut = $0 }
+                        )
+                        if state.pushToTalkShortcut != .defaultPushToTalk {
+                            Button("Reset") {
+                                shortcutNote = nil
+                                state.pushToTalkShortcut = .defaultPushToTalk
+                            }
+                            .buttonStyle(LinkButton())
+                        }
+                    }
+                }
+                LabeledContent("Toggle Live mode") {
+                    HStack(spacing: 8) {
+                        ShortcutRecorder(
+                            shortcut: Binding(
+                                get: { state.toggleLiveShortcut },
+                                set: { next in
+                                    if let next, next == state.pushToTalkShortcut {
+                                        shortcutNote = "Already assigned to Push to talk."
+                                        return
+                                    }
+                                    shortcutNote = nil
+                                    state.toggleLiveShortcut = next
+                                }
+                            ),
+                            allowClear: true,
+                            onRecordingChange: { state.recordingShortcut = $0 }
+                        )
+                        if state.toggleLiveShortcut != .defaultToggleLive {
+                            Button("Reset") {
+                                shortcutNote = nil
+                                state.toggleLiveShortcut = .defaultToggleLive
+                            }
+                            .buttonStyle(LinkButton())
+                        }
+                    }
+                }
+                if let shortcutNote {
+                    Text(shortcutNote).font(T.caption).foregroundStyle(P.hold)
+                }
+                Text("Click a shortcut and press a new modifier + key combo (or a function key). Press Esc to cancel.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
+            Section(header: FormHeader("Safety & confirmation (fixed)")) {
                 LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
                 LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
             }
         }
+        .onDisappear { state.recordingShortcut = false }
     }
 
     var voice: some View {
@@ -250,5 +348,94 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+/// Interactive macOS shortcut recorder button using a local NSEvent key monitor.
+struct ShortcutRecorder: View {
+    @Binding var shortcut: Shortcut?
+    var allowClear: Bool = false
+    var onRecordingChange: (Bool) -> Void = { _ in }
+
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                recording ? stopRecording() : startRecording()
+            } label: {
+                Text(recording ? "Press keys…" : (shortcut?.display ?? "Not set"))
+                    .font(T.mono)
+                    .foregroundStyle(recording ? P.canopy : (shortcut == nil ? P.ink3 : P.ink))
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: 74, minHeight: 22)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(recording ? P.canopySoft : P.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(recording ? P.canopy : P.hairlineStrong, lineWidth: recording ? 1.5 : 0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(recording ? "Recording shortcut, press keys" : "Record shortcut")
+
+            if allowClear, shortcut != nil, !recording {
+                Button {
+                    shortcut = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(P.ink3)
+                }
+                .buttonStyle(.plain)
+                .help("Clear shortcut")
+                .accessibilityLabel("Clear shortcut")
+            }
+        }
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        recording = true
+        onRecordingChange(true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = UInt32(event.keyCode)
+            let mods = Self.carbonModifiers(from: event.modifierFlags)
+            // Esc without modifiers cancels recording.
+            if code == 53 && mods == 0 {
+                stopRecording()
+                return nil
+            }
+            // Delete/Backspace without modifiers clears optional shortcut.
+            if allowClear && (code == 51 || code == 117) && mods == 0 {
+                shortcut = nil
+                stopRecording()
+                return nil
+            }
+            let candidate = Shortcut(keyCode: code, modifiers: mods)
+            if candidate.isValid {
+                shortcut = candidate
+                stopRecording()
+                return nil
+            }
+            NSSound.beep()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+        if recording {
+            recording = false
+            onRecordingChange(false)
+        }
+    }
+
+    private static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var out: UInt32 = 0
+        if flags.contains(.control) { out |= Shortcut.Mod.control }
+        if flags.contains(.option) { out |= Shortcut.Mod.option }
+        if flags.contains(.shift) { out |= Shortcut.Mod.shift }
+        if flags.contains(.command) { out |= Shortcut.Mod.command }
+        return out
     }
 }

@@ -7,6 +7,7 @@ struct HistoryView: View {
     @ObservedObject var state: AppState
     @State var selection: String?
     @State var query = ""
+    @State var copiedTaskID: String?
 
     var filtered: [TaskRecord] {
         query.isEmpty ? state.tasks : state.tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
@@ -86,11 +87,28 @@ struct HistoryView: View {
                         state.mode = .dryRun
                         state.ask(t.title)
                     }.buttonStyle(SecondaryButton())
-                    Button("Copy log") {
+                    Button(copiedTaskID == t.id ? "Copied" : "Copy log") {
                         let log = t.steps.map { "\($0.line)\t\(String(format: "%.2f s", $0.totalMs / 1000))" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(log, forType: .string)
+                        copiedTaskID = t.id
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            if copiedTaskID == t.id { copiedTaskID = nil }
+                        }
                     }.buttonStyle(SecondaryButton())
+                    Spacer()
+                    if t.state != "active" {
+                        Button("Delete") {
+                            state.deleteTask(id: t.id)
+                            selection = state.tasks.first?.id
+                        }.buttonStyle(LinkButton(color: P.cutaway))
+                    }
+                    if state.tasks.contains(where: { $0.state != "active" }) {
+                        Button("Clear all") {
+                            state.clearHistory()
+                            selection = state.tasks.first?.id
+                        }.buttonStyle(LinkButton())
+                    }
                 }
             }
             .padding(20)

@@ -11,6 +11,8 @@ public struct SessionConfig {
     public var captureEnabled = true
     /// Without an overlay (freefall-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
+    /// Cap the overlay confirmation countdown (seconds); nil uses the 10 s default.
+    public var confirmCountdown: Double? = nil
     public var staleMs: Double = 1500
     public var flyBeforeActing = true
     /// Stop a running command when the user touches the mouse or keyboard.
@@ -385,7 +387,7 @@ public final class ClientSession {
 
     func confirm(_ r: ConfirmRequest) {
         if let o = overlay {
-            o.model.requestConfirm(id: r.confirm_id, summary: r.summary, countdown: min(r.countdown_s, 10))
+            o.model.requestConfirm(id: r.confirm_id, summary: r.summary, countdown: min(r.countdown_s, config.confirmCountdown ?? 10))
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")

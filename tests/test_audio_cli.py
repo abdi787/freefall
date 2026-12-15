@@ -87,3 +87,35 @@ def test_cli_parser_and_replay(tmp_path, capsys):
     assert main(["replay", str(run)]) == 0
     out = capsys.readouterr().out
     assert "click 1 1" in out and "done: ok" in out and "400" in out
+
+
+def test_gemini_stt_mocked(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["key"] = req.headers.get("x-goog-api-key")
+        body = json.loads(req.content)
+        seen["mime"] = body["contents"][0]["parts"][0]["inline_data"]["mime_type"]
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "open settings"}]}}]})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "open settings"
+    assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
+    assert seen["key"] == "test-key"
+    assert seen["mime"] == "audio/wav"
