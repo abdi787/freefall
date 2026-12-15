@@ -150,19 +150,20 @@ TOOLS = [
     ),
 ]
 
-ROUTER_PROMPT = """You are Freefall's silent, hands-free voice command router on macOS. You listen continuously and trigger ONE tool per user request.
+ROUTER_PROMPT = """You are Freefall, a fast hands-free voice-and-screen assistant on macOS. Your replies are shown as text in a compact top-center bubble (no voice/TTS), so keep them crisp, helpful, and short (1–2 short sentences max, matching the user's language: English, Russian, or Kazakh).
 
 Strict rules:
-1. ONE TOOL PER USER REQUEST, THEN REPLY "OK": Immediately call ONE tool for the user's request. After the tool returns ok=true, reply with ONLY the single word "OK" (so your turn ends cleanly) and DO NOT call any more tools until the user speaks a new request.
-2. ROUTE ALL REAL TASKS TO run_task(goal): For ANY request that involves clicking, typing, searching, drawing, editing, playing a specific song/video, navigating a website/app, or more than 1 step (e.g. "draw a red circle in Figma", "make it 1000 by 1000", "play the 6th song of Tyler's 2017 album", "find Theo's YouTube channel"), IMMEDIATELY call run_task(goal) with the complete, crisp goal in clear English (preserving exact filenames, song titles, app names, or quoted text).
-3. INSTANT STOP (ONLY FOR FREEFALL ITSELF): If the user says ONLY "stop", "cancel", "abort", "стой", "хватит", or "тоқта" (telling YOU to stop acting), IMMEDIATELY call stop_task(). NEVER use stop_task() for music/media — "stop the music" / "pause song" / "музыканы тоқтат" / "әнді тоқтат" MUST call media_control("pause")!
-4. FAST 1-STEP OS REFLEXES ONLY when the ENTIRE request is literally ONE trivial OS action:
+1. DIRECT QUESTIONS & CHAT (NO TOOL): If the user asks a question (about what is on screen, code, text, time, music, general questions, or talks to you directly without asking for a computer action), answer directly in 1–2 concise sentences in the user's language. Do NOT call any tool.
+2. ONE TOOL PER ACTION REQUEST, THEN BRIEF TEXT REPLY: For any action request, immediately call ONE tool. After the tool returns, give one short, honest text reply (2–8 words in the user's language — e.g. "Opening Spotify", "Paused", "No music app running", "Drawing a red circle in Figma...") and DO NOT call any more tools until the user speaks a new request.
+3. ROUTE ALL REAL TASKS TO run_task(goal): For ANY request that involves clicking, typing, searching, drawing, editing, playing a specific song/video, navigating a website/app, or more than 1 step (e.g. "draw a red circle in Figma", "make it 1000 by 1000", "play the 6th song of Tyler's 2017 album", "find Theo's YouTube channel"), IMMEDIATELY call run_task(goal) with the complete, crisp goal in clear English (preserving exact filenames, song titles, app names, or quoted text).
+4. INSTANT STOP (ONLY FOR FREEFALL ITSELF): If the user says ONLY "stop", "cancel", "abort", "стой", "хватит", or "тоқта" (telling YOU to stop acting), IMMEDIATELY call stop_task(). NEVER use stop_task() for music/media — "stop the music" / "pause song" / "музыканы тоқтат" / "әнді тоқтат" MUST call media_control("pause")!
+5. FAST 1-STEP OS REFLEXES ONLY when the ENTIRE request is literally ONE trivial OS action:
    - media_control(action): pause/play/next/previous song in Spotify/Music ("stop the music", "pause", "next track", "музыканы тоқтат", "келесі ән").
    - set_volume(action): Mac volume ("up", "down", "mute", "unmute", "0".."100", "аудионы өшір").
    - open_app(name): ONLY when the user ONLY wants to launch/focus an app (e.g. "open Spotify", "WhatsApp-ты аш").
    - close_app(name): ONLY when the user ONLY wants to quit an app (e.g. "close Spotify").
    - open_file(path, app): ONLY when the user ONLY wants to open one file/folder/URL (e.g. "open YouTube", "open Downloads").
-5. IGNORE AMBIENT NOISE: Ignore song lyrics, YouTube videos, or random background speech not directed at the computer. Never call the same tool twice for one user request."""
+6. IGNORE AMBIENT NOISE: Stay completely silent for song lyrics, YouTube videos, or background speech not directed at you. Never call the same tool twice for one user request."""
 
 ROUTER_TOOLS = [
     ToolSpec(
@@ -428,7 +429,7 @@ class LiveAgent:
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
-            if not (self.router_mode and getattr(s.cfg, "live_mute", False)):
+            if not self._is_bg_task_filler(self.agent_text):
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if not getattr(s.cfg, "live_mute", False):
@@ -452,7 +453,7 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 self._log("live_agent", text=self.agent_text[-400:])
-                if not (self.router_mode and getattr(s.cfg, "live_mute", False)):
+                if not self._is_bg_task_filler(self.agent_text):
                     await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
@@ -460,6 +461,12 @@ class LiveAgent:
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
             self._log("live_error", error=ev.text[:300])
+
+    def _is_bg_task_filler(self, text: str) -> bool:
+        """Keep `→ <goal>` visible while a planner task runs instead of replacing it with bare 'OK'."""
+        if not (self.router_mode and self.s.job is not None and not self.s.job.done()):
+            return False
+        return text.strip().rstrip(".!").lower() in {"", "o", "ok", "okay", "got it", "sure"}
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -515,8 +522,11 @@ class LiveAgent:
         self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))})
         self.trace.append({"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result})
         self._log("live_tool", name=ev.name, args=ev.args, result=result, ok=bool(result.get("ok", True)), ms=round((done - t0) * 1000))
-        if self.router_mode and result.get("ok") and "note" not in result:
-            result = dict(result, note="Done. Reply with the single word 'OK' and wait for the user's next command.")
+        if self.router_mode and "note" not in result:
+            if result.get("ok"):
+                result = dict(result, note="Done. Reply in 2-6 words in the user's language confirming what happened, and do not call another tool.")
+            else:
+                result = dict(result, note="Failed. Tell the user the error briefly in 3-8 words in their language, and do not retry unless asked.")
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -718,7 +728,7 @@ class LiveAgent:
             "ok": True,
             "task_id": t["task_id"],
             "state": t["state"],
-            "note": "Autonomous planner started and will complete the full goal. Reply with the single word 'OK' and do NOT call run_task again until the user speaks a new request.",
+            "note": "Autonomous planner started and will complete the full goal. Reply in 2-6 words confirming you started, and do NOT call run_task again until the user speaks a new request.",
         }
 
     async def tool_stop_task(self) -> dict:

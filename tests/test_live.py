@@ -477,11 +477,21 @@ def test_live_planner_router_mode_and_python_wait(monkeypatch):
     async def run():
         await a.start()
         assert set(backend.tools) == {t.name for t in ROUTER_TOOLS}
-        # Agent transcript chatter is suppressed in muted router mode
-        await a._on_event(LiveEvent("transcript_out", text="Sure!"))
-        assert not any(k == "live.transcript" and d.get("role") == "agent" for k, d in emitted)
+        # Muted router mode keeps TTS audio_out silent while still showing text replies in the HUD bubble
+        media_sent = []
+        async def fake_emit_media(kind, payload):
+            media_sent.append((kind, payload))
+        s.emit_media = fake_emit_media
+        await a._on_event(LiveEvent("audio_out", audio=b"\x00\x01" * 16))
+        assert not media_sent
+        await a._on_event(LiveEvent("transcript_out", text="Sure, I can help!"))
+        assert any(k == "live.transcript" and d.get("role") == "agent" and "Sure" in d.get("text", "") for k, d in emitted)
         res = await a.tool_run_task("Draw a red circle in Figma")
         assert res["ok"]
+        # Bare 'OK' filler does not clobber `→ <goal>` while the background planner task is running
+        a.agent_text = ""
+        await a._on_event(LiveEvent("transcript_out", text="OK."))
+        assert not any(k == "live.transcript" and d.get("role") == "agent" and d.get("text") == "OK." for k, d in emitted)
         # Deduplicate immediate repeat
         dup = await a.tool_run_task("Draw a red circle in Figma")
         assert dup.get("deduplicated") is True
