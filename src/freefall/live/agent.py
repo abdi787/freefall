@@ -38,12 +38,15 @@ Rules (strict):
 4. USE THE RIGHT TOOL:
    - To launch or focus any macOS app, ALWAYS call open_app(name).
    - To quit/close any macOS app, ALWAYS call close_app(name) (never try cmd+q or clicking the top menu bar).
+   - To open a specific file or folder (e.g. "open tetris.html", "open Downloads", "open pddtest_questions.json in VS Code"), ALWAYS call open_file(path, app) first — it searches ~/Downloads, ~/Desktop, ~/Documents automatically.
    - For UI interaction inside a visible window, call act(lines) using @"target" descriptions (or find refs @t1). Never invent pixel coordinates.
+   - macOS tips: in Finder, press cmd+o or double @"filename" to open a file (NEVER press enter in Finder — Enter renames!). Always use "~/" (e.g. "~/Downloads") instead of guessing "/Users/...". Add "wait 250" between clicking a menu and clicking a menu item.
    - To fill a field: click @"the field", type "text", press enter.
 
 Tools:
 - open_app(name): launch or focus a macOS app by name (e.g. "Visual Studio Code", "Safari", "Google Chrome", "Terminal", "Finder").
 - close_app(name): gracefully quit a running macOS app by name (e.g. "Visual Studio Code", "WhatsApp", "Safari").
+- open_file(path, app): open a file or folder by path or filename (auto-searches ~/Downloads, ~/Desktop, ~/Documents); optionally specify app (e.g. "Visual Studio Code").
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press cmd+a       wait 300
@@ -71,6 +74,18 @@ TOOLS = [
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Application name as shown on macOS."}},
             "required": ["name"],
+        },
+    ),
+    ToolSpec(
+        "open_file",
+        "Open a file or folder by path or filename (auto-searches ~/Downloads, ~/Desktop, ~/Documents). Optional app name (e.g. 'Visual Studio Code').",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File/folder path (supports ~/) or filename to search for."},
+                "app": {"type": "string", "description": "Optional macOS application name to open the file with."},
+            },
+            "required": ["path"],
         },
     ),
     ToolSpec(
@@ -380,6 +395,7 @@ class LiveAgent:
         handler = {
             "open_app": self.tool_open_app,
             "close_app": self.tool_close_app,
+            "open_file": self.tool_open_file,
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
@@ -539,6 +555,71 @@ class LiveAgent:
                 return {"ok": True, "closed": cand}
             last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
         return {"ok": False, "error": last_err or f"could not close {app}"}
+
+    async def tool_open_file(self, path: str = "", app: str = "") -> dict:
+        from pathlib import Path
+
+        raw = path.strip()
+        if not raw or "\x00" in raw or len(raw) > 300:
+            return {"ok": False, "error": "invalid path"}
+        if self.s.mode == "dry-run":
+            return {"ok": True, "dry_run": True, "note": f"would open {raw}"}
+
+        # 1. Direct path check (supports ~/)
+        target: Path | None = None
+        direct = Path(raw).expanduser()
+        if direct.exists():
+            target = direct
+        else:
+            # 2. Search common user folders by exact, case-insensitive, or token match
+            home = Path.home()
+            norm = re.sub(r"[^a-z0-9]+", "", raw.lower())
+            roots = [home / "Downloads", home / "Desktop", home / "Documents", home]
+            best: tuple[int, Path] | None = None
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                try:
+                    entries = list(root.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    name_low = entry.name.lower()
+                    entry_norm = re.sub(r"[^a-z0-9]+", "", name_low)
+                    if name_low == raw.lower():
+                        best = (3, entry)
+                        break
+                    if norm and entry_norm == norm:
+                        best = (2, entry) if best is None or 2 > best[0] else best
+                    elif norm and norm in entry_norm:
+                        best = (1, entry) if best is None or 1 > best[0] else best
+                if best and best[0] == 3:
+                    break
+            if best:
+                target = best[1]
+
+        if target is None:
+            return {"ok": False, "error": f"file not found: {raw}"}
+
+        cmd = ["open"]
+        app_name = app.strip()
+        if app_name:
+            if app_name.startswith("-") or "/" in app_name or "\x00" in app_name:
+                return {"ok": False, "error": "invalid app name"}
+            aliases = {"vs code": "Visual Studio Code", "vscode": "Visual Studio Code", "chrome": "Google Chrome"}
+            cmd += ["-a", aliases.get(app_name.lower(), app_name)]
+        cmd.append(str(target))
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if proc.returncode == 0:
+            self.last_act_t = self.s.clock.now()
+            return {"ok": True, "opened": str(target), "app": app_name or "default"}
+        return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "open failed"}
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])

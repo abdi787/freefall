@@ -148,13 +148,17 @@ class GeminiLiveBackend:
                     yield LiveEvent("interrupted")
                 turn = sc.get("modelTurn")
                 if isinstance(turn, dict):
+                    # For native-audio sessions with outputAudioTranscription,
+                    # spoken words come through `outputTranscription`; raw
+                    # `part.text` in `modelTurn` can contain internal reasoning.
+                    use_part_text = not (self.config.output_audio_transcription and "AUDIO" in self.config.response_modalities)
                     for part in turn.get("parts") or []:
                         if not isinstance(part, dict) or part.get("thought"):
                             continue
                         inline = part.get("inlineData")
                         if isinstance(inline, dict) and inline.get("data"):
                             yield LiveEvent("audio_out", audio=base64.b64decode(inline["data"]))
-                        if part.get("text"):
+                        if use_part_text and part.get("text"):
                             yield LiveEvent("transcript_out", text=part["text"])
                 out = sc.get("outputTranscription")
                 if isinstance(out, dict) and out.get("text"):

@@ -89,7 +89,8 @@ def test_gemini_events_parsing():
         {"serverContent": {"inputTranscription": {"text": "search for Jev"}}},
         {"toolCall": {"functionCalls": [{"id": "c1", "name": "act", "args": {"lines": ["press enter"]}}]}},
         {"serverContent": {"interrupted": True}},
-        {"serverContent": {"outputTranscription": {"text": "Done."}, "turnComplete": True},
+        {"serverContent": {"modelTurn": {"parts": [{"text": "internal thought without flag"}]},
+                           "outputTranscription": {"text": "Done."}, "turnComplete": True},
          "usageMetadata": {"promptTokenCount": 10, "responseTokenCount": 2}},
     ])
 
@@ -102,6 +103,7 @@ def test_gemini_events_parsing():
     assert ("tool_call", "act") in kinds
     assert ("interrupted", "") in kinds
     assert ("transcript_out", "Done.") in kinds and ("turn_complete", "") in kinds
+    assert ("transcript_out", "internal thought without flag") not in kinds
     assert kinds[-1][0] == "closed"
 
 
@@ -110,7 +112,7 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "act", "find", "check", "say", "task"}
+    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "open_file", "act", "find", "check", "say", "task"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 
