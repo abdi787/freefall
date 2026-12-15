@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import FreefallCore
+import QuartzCore
 
 public struct SessionConfig {
     public var brainURL = URL(string: Freefall.defaultBrainURL)!
@@ -58,8 +59,29 @@ public final class ClientSession {
     public private(set) var sessionID: String?
     public private(set) var busy = false
     public private(set) var stopped = false
-    /// True while the live agent's speaker audio is actively playing (plus echo tail).
-    public var isAgentSpeaking: Bool { voice.isSpeaking }
+    private let speakLock = NSLock()
+    private var speakingUntil: Double = 0
+    /// True while the live agent's speaker audio is actively playing (plus 350 ms echo tail).
+    /// Safe to call from any thread (including AVAudioEngine's realtime mic tap) without touching `voice`.
+    public var isAgentSpeaking: Bool {
+        speakLock.lock()
+        let until = speakingUntil
+        speakLock.unlock()
+        return CACurrentMediaTime() < until + 0.35
+    }
+    private func markAgentSpoke(pcmBytes: Int) {
+        let dur = Double(pcmBytes / 2) / 24_000.0
+        guard dur > 0 else { return }
+        let now = CACurrentMediaTime()
+        speakLock.lock()
+        speakingUntil = max(now, speakingUntil) + dur
+        speakLock.unlock()
+    }
+    private func clearAgentSpeaking() {
+        speakLock.lock()
+        speakingUntil = 0
+        speakLock.unlock()
+    }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     var history: FrameHistory
@@ -101,6 +123,7 @@ public final class ClientSession {
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] m in
             guard let self, m.kind == .voice, self.config.speakLive, !self.stopped else { return }
+            self.markAgentSpoke(pcmBytes: m.payload.count)
             self.voice.play(m.payload)
         }
         connection.onClose = { [weak self] why in
@@ -252,6 +275,7 @@ public final class ClientSession {
 
     public func stopLive() {
         send(EventType.liveStop, [String: String]())
+        clearAgentSpeaking()
         voice.flush()
     }
 
@@ -360,7 +384,7 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
+                if !l.on { clearAgentSpeaking(); voice.flush() }
                 overlay?.model.set(state: l.on ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -376,7 +400,7 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
-                if a.interrupted == true { voice.flush() }
+                if a.interrupted == true { clearAgentSpeaking(); voice.flush() }
                 if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
@@ -519,7 +543,7 @@ public final class ClientSession {
     func halt(nack scope: NackScope?) {
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
-        if scope == .escape { voice.flush() }
+        if scope == .escape { clearAgentSpeaking(); voice.flush() }
         inFlight = nil
         busy = false
         generation = UUID()
