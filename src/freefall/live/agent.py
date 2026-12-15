@@ -102,6 +102,17 @@ TOOLS = [
         },
     ),
     ToolSpec(
+        "media_control",
+        "Control Spotify / Apple Music playback instantly: 'pause', 'play', 'toggle', 'next', 'previous'. Use for 'stop the music', 'pause song', 'музыканы тоқтат', 'келесі ән'.",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "One of: pause, play, toggle, next, previous."},
+            },
+            "required": ["action"],
+        },
+    ),
+    ToolSpec(
         "act",
         "Run Freefall command lines in order (click @\"target\", type \"text\", press KEY, scroll, wait). Use @\"description\" or a find ref instead of coordinates.",
         {
@@ -144,12 +155,13 @@ ROUTER_PROMPT = """You are Freefall's silent, hands-free voice command router on
 Strict rules:
 1. ONE TOOL PER USER REQUEST, THEN REPLY "OK": Immediately call ONE tool for the user's request. After the tool returns ok=true, reply with ONLY the single word "OK" (so your turn ends cleanly) and DO NOT call any more tools until the user speaks a new request.
 2. ROUTE ALL REAL TASKS TO run_task(goal): For ANY request that involves clicking, typing, searching, drawing, editing, playing a specific song/video, navigating a website/app, or more than 1 step (e.g. "draw a red circle in Figma", "make it 1000 by 1000", "play the 6th song of Tyler's 2017 album", "find Theo's YouTube channel"), IMMEDIATELY call run_task(goal) with the complete, crisp goal in clear English (preserving exact filenames, song titles, app names, or quoted text).
-3. INSTANT STOP: If the user says "stop", "cancel", "abort", "стой", "хватит", or "тоқта", IMMEDIATELY call stop_task().
+3. INSTANT STOP (ONLY FOR FREEFALL ITSELF): If the user says ONLY "stop", "cancel", "abort", "стой", "хватит", or "тоқта" (telling YOU to stop acting), IMMEDIATELY call stop_task(). NEVER use stop_task() for music/media — "stop the music" / "pause song" / "музыканы тоқтат" / "әнді тоқтат" MUST call media_control("pause")!
 4. FAST 1-STEP OS REFLEXES ONLY when the ENTIRE request is literally ONE trivial OS action:
-   - open_app(name): ONLY when the user ONLY wants to launch/focus an app (e.g. "open Spotify", "open Terminal").
+   - media_control(action): pause/play/next/previous song in Spotify/Music ("stop the music", "pause", "next track", "музыканы тоқтат", "келесі ән").
+   - set_volume(action): Mac volume ("up", "down", "mute", "unmute", "0".."100", "аудионы өшір").
+   - open_app(name): ONLY when the user ONLY wants to launch/focus an app (e.g. "open Spotify", "WhatsApp-ты аш").
    - close_app(name): ONLY when the user ONLY wants to quit an app (e.g. "close Spotify").
    - open_file(path, app): ONLY when the user ONLY wants to open one file/folder/URL (e.g. "open YouTube", "open Downloads").
-   - set_volume(action): ONLY Mac volume ("up", "down", "mute", "unmute", or "0".."100").
 5. IGNORE AMBIENT NOISE: Ignore song lyrics, YouTube videos, or random background speech not directed at the computer. Never call the same tool twice for one user request."""
 
 ROUTER_TOOLS = [
@@ -166,13 +178,14 @@ ROUTER_TOOLS = [
     ),
     ToolSpec(
         "stop_task",
-        "Immediately stop/cancel the currently running autonomous task.",
+        "Immediately stop/cancel the currently running autonomous Freefall task (NOT for pausing music — use media_control for music).",
         {"type": "object", "properties": {}},
     ),
     TOOLS[0],  # open_app
     TOOLS[1],  # close_app
     TOOLS[2],  # open_file
     TOOLS[3],  # set_volume
+    TOOLS[4],  # media_control
 ]
 
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
@@ -479,6 +492,7 @@ class LiveAgent:
             "close_app": self.tool_close_app,
             "open_file": self.tool_open_file,
             "set_volume": self.tool_set_volume,
+            "media_control": self.tool_media_control,
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
@@ -651,6 +665,12 @@ class LiveAgent:
 
     async def tool_set_volume(self, action: str = "") -> dict:
         res = await macos_act.set_volume(action, dry_run=self.s.mode == "dry-run")
+        if res.get("ok") and not res.get("dry_run"):
+            self.last_act_t = self.s.clock.now()
+        return res
+
+    async def tool_media_control(self, action: str = "") -> dict:
+        res = await macos_act.media_control(action, dry_run=self.s.mode == "dry-run")
         if res.get("ok") and not res.get("dry_run"):
             self.last_act_t = self.s.clock.now()
         return res

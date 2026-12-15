@@ -13,7 +13,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Callable, TextIO, Protocol
+from typing import Awaitable, Callable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
@@ -85,6 +85,115 @@ def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
 
 
+_ROLE_SHORT = {
+    "AXButton": "Btn",
+    "AXMenuButton": "Menu",
+    "AXPopUpButton": "Menu",
+    "AXTextField": "Input",
+    "AXTextArea": "Input",
+    "AXSearchField": "Input",
+    "AXComboBox": "Input",
+    "AXLink": "Link",
+    "AXCheckBox": "Check",
+    "AXRadioButton": "Radio",
+    "AXTab": "Tab",
+    "AXMenuItem": "Menu",
+    "AXStaticText": "Txt",
+    "AXRow": "Row",
+    "AXCell": "Cell",
+    "AXImage": "Img",
+    "AXDisclosureTriangle": "Toggle",
+}
+_INTERACTIVE_SHORT = {"Btn", "Input", "Link", "Menu", "Check", "Radio", "Tab", "Toggle"}
+
+
+def format_ax_elements(
+    elements: list[dict], frame: Frame, task: str, space: str, *, limit: int = 55
+) -> str | None:
+    """Compact exact-center UI map from macOS Accessibility for the planner."""
+    if not elements or frame.width <= 0 or frame.height <= 0:
+        return None
+    task_toks = {w for w in re.findall(r"[^\W_]+", task.lower()) if len(w) >= 2}
+    grid = space == NORM1000
+    items: list[tuple[int, int, int, str]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for el in elements:
+        role = str(el.get("role") or "")
+        if role == "AXMenuBarItem":
+            continue
+        w, h = el.get("w", 0), el.get("h", 0)
+        if w <= 0 or h <= 0:
+            continue
+        cx_px = el.get("x", 0) + w / 2
+        cy_px = el.get("y", 0) + h / 2
+        if not (0 <= cx_px < frame.width and 26 <= cy_px < frame.height):
+            continue
+        raw_lbl = next(
+            (str(el[k]).strip() for k in ("title", "label", "placeholder", "value") if el.get(k) and str(el[k]).strip()),
+            "",
+        )
+        if not raw_lbl:
+            continue
+        lbl = re.sub(r"\s+", " ", raw_lbl)[:36].replace('"', "'")
+        cx = round(cx_px * 1000 / frame.width) if grid else round(cx_px)
+        cy = round(cy_px * 1000 / frame.height) if grid else round(cy_px)
+        key = (lbl.lower(), cx // 10, cy // 10)
+        if key in seen:
+            continue
+        seen.add(key)
+        short = _ROLE_SHORT.get(role, role.removeprefix("AX") or "El")
+        el_toks = set(re.findall(r"[^\W_]+", lbl.lower()))
+        matches_task = bool(task_toks and (task_toks & el_toks or any(t in lbl.lower() for t in task_toks if len(t) >= 3)))
+        prio = 3 if matches_task else (2 if short in _INTERACTIVE_SHORT else 1)
+        items.append((prio, cy, cx, f'{short} "{lbl}" {cx} {cy}'))
+    if not items:
+        return None
+    # Keep top-priority items (all task matches first, then interactive controls, then text),
+    # then sort in natural top-to-bottom reading order.
+    items.sort(key=lambda it: (-it[0], it[1] // 12, it[2]))
+    chosen = sorted(items[:limit], key=lambda it: (it[1] // 12, it[2]))
+    units = "0-1000 grid" if grid else "pixels"
+    return f"UI elements (exact centers on {units} — use these coordinates directly when matching):\n" + " | ".join(
+        it[3] for it in chosen
+    )
+
+
+def mark_last_click(frame: Frame, px: tuple[int, int]) -> Frame:
+    """Return a copy of `frame` with a high-contrast magenta crosshair at `px`."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    try:
+        with Image.open(BytesIO(frame.jpeg)) as im:
+            out = im.convert("RGB")
+        draw = ImageDraw.Draw(out)
+        x, y = int(px[0]), int(px[1])
+        r = 11
+        arm = 20
+        # Dark outline first so the crosshair is crisp on both white and dark UIs
+        for color, width in (((0, 0, 0), 4), ((255, 0, 255), 2)):
+            draw.ellipse((x - r, y - r, x + r, y + r), outline=color, width=width)
+            draw.line((x - arm, y, x - 4, y), fill=color, width=width)
+            draw.line((x + 4, y, x + arm, y), fill=color, width=width)
+            draw.line((x, y - arm, x, y - 4), fill=color, width=width)
+            draw.line((x, y + 4, x, y + arm), fill=color, width=width)
+        buf = BytesIO()
+        out.save(buf, "JPEG", quality=75)
+        return Frame(
+            jpeg=buf.getvalue(),
+            width=frame.width,
+            height=frame.height,
+            t=frame.t,
+            seq=frame.seq,
+            display=frame.display,
+            changed=frame.changed,
+            meta=frame.meta,
+            label=frame.label,
+        )
+    except Exception:
+        return frame
+
+
 class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
@@ -119,12 +228,14 @@ class Brain:
         user_idle: Callable[[], float] | None = None,
         pointer=None,
         done_verifier: Decider | None = None,
+        ax_query: Callable[[], Awaitable[list[dict] | None]] | None = None,
     ):
         self.provider = provider
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
         self.decider = decider
         self.done_verifier = done_verifier
+        self.ax_query = ax_query
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
@@ -153,6 +264,8 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._turn_verbs: list[str] = []
+        self._last_click_px: tuple[int, int] | None = None
+        self._last_click_written: tuple[int, int] | None = None
         self.last_point = None  # PointResult of the last `point` line
 
     # ------------------------------------------------------------------ utils
@@ -296,6 +409,24 @@ class Brain:
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+        elif cmd.verb in ("click", "double") and "x" in cmd.args and "y" in cmd.args:
+            px = (int(cmd.args["x"]), int(cmd.args["y"]))
+            wx = round(px[0] * 1000 / max(1, frame.width)) if self.space == NORM1000 else px[0]
+            wy = round(px[1] * 1000 / max(1, frame.height)) if self.space == NORM1000 else px[1]
+            if (
+                self._last_click_px is not None
+                and abs(px[0] - self._last_click_px[0]) <= 16
+                and abs(px[1] - self._last_click_px[1]) <= 16
+            ):
+                self.feedback.append(
+                    f"Warning: you clicked near ({wx}, {wy}) again (shown by the magenta crosshair on the screenshot). "
+                    "Do NOT repeat the same spot — inspect where the crosshair landed, use the UI elements list, or offset your click."
+                )
+            self._last_click_px = px
+            self._last_click_written = (wx, wy)
+        elif cmd.verb in ("open_app", "open_url"):
+            self._last_click_px = None
+            self._last_click_written = None
         self._finish_timing(timing)
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
@@ -430,6 +561,21 @@ class Brain:
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
         a = self.tasks.active()
+        turn_hints = list(self.hints)
+        if self.ax_query is not None:
+            try:
+                ax_els = await asyncio.wait_for(self.ax_query(), timeout=0.35)
+                if ax_els:
+                    ax_summary = format_ax_elements(ax_els, frame, self.task, self.space)
+                    if ax_summary:
+                        turn_hints.append(ax_summary)
+            except Exception:
+                pass
+        if self._last_click_written is not None and not self.cfg.dry_run:
+            turn_hints.append(
+                f"Last click landed at: {self._last_click_written[0]} {self._last_click_written[1]} "
+                "(marked with a magenta crosshair on the screenshot)."
+            )
         context = build_context(
             task=self.task,
             frame=frame,
@@ -442,12 +588,15 @@ class Brain:
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=turn_hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        send_frames = list(frames)
+        if self._last_click_px is not None and not self.cfg.dry_run and send_frames:
+            send_frames[-1] = mark_last_click(send_frames[-1], self._last_click_px)
+        images = send_frames + self.extra_images
         self.extra_images = []
         messages = [Message("system", system_prompt(self.space, pointer=self.pointer is not None)),
                     Message("user", context)]

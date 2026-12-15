@@ -112,7 +112,7 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "open_file", "set_volume", "act", "find", "check", "say", "task"}
+    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "open_file", "set_volume", "media_control", "act", "find", "check", "say", "task"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 
@@ -612,3 +612,38 @@ def test_stale_disabled_for_animated_and_multishape_turns():
     cmd = parse_line("click 50 50")
     assert stale(cmd, f1, f2, 5.0, max_age_s=1.5)
     assert not stale(cmd, f1, f2, 5.0, max_age_s=0.0)
+
+
+def test_ax_map_crosshair_repeat_guard_and_media_control():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.act import macos as macos_act
+    from freefall.brain.loop import format_ax_elements, mark_last_click
+    from freefall.commands import Command, NORM1000, parse_line
+
+    buf = BytesIO()
+    Image.new("RGB", (1000, 1000), (255, 255, 255)).save(buf, "JPEG")
+    f = Frame(buf.getvalue(), 1000, 1000, 0.0)
+
+    els = [
+        {"role": "AXMenuBarItem", "title": "File", "x": 20, "y": 5, "w": 30, "h": 20},
+        {"role": "AXButton", "title": "Stickers", "x": 800, "y": 330, "w": 30, "h": 18},
+        {"role": "AXStaticText", "title": "Nurasyl 110", "x": 300, "y": 290, "w": 80, "h": 20},
+    ]
+    summary = format_ax_elements(els, f, "Send a sticker to Nurasyl 110", NORM1000)
+    assert summary is not None
+    assert 'Btn "Stickers" 815 339' in summary
+    assert 'Txt "Nurasyl 110" 340 300' in summary
+    assert "File" not in summary  # menu bar excluded
+
+    marked = mark_last_click(f, (500, 500))
+    assert marked.jpeg != f.jpeg
+    assert marked.width == f.width and marked.height == f.height
+
+    # media command parsing & dry-run
+    c = parse_line('media "pause"')
+    assert isinstance(c, Command) and c.verb == "media" and c.args["text"] == "pause"
+    r_ok = asyncio.run(macos_act.media_control("pause", dry_run=True))
+    r_bad = asyncio.run(macos_act.media_control("teleport", dry_run=True))
+    assert r_ok["ok"] and r_ok["dry_run"]
+    assert not r_bad["ok"]

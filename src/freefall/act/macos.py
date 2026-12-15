@@ -227,3 +227,81 @@ async def set_volume(action: str, *, dry_run: bool = False) -> dict:
         level_out = stdout.decode("utf-8", errors="replace").strip()
         return {"ok": True, "volume": label, "level": int(level_out) if level_out.isdigit() else level_out}
     return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "volume failed"}
+
+
+async def media_control(action: str, *, dry_run: bool = False) -> dict:
+    """Fast native macOS media playback control for Spotify / Apple Music (~50 ms)."""
+    val = action.strip().lower().replace("-", "_").replace(" ", "_")
+    mapping = {
+        "pause": ("pause", "pause"),
+        "stop": ("pause", "pause"),
+        "play": ("play", "play"),
+        "resume": ("play", "play"),
+        "toggle": ("playpause", "playpause"),
+        "play_pause": ("playpause", "playpause"),
+        "playpause": ("playpause", "playpause"),
+        "next": ("next track", "next track"),
+        "skip": ("next track", "next track"),
+        "previous": ("previous track", "previous track"),
+        "prev": ("previous track", "previous track"),
+        "back": ("previous track", "previous track"),
+    }
+    cmd_pair = mapping.get(val)
+    if cmd_pair is None:
+        return {"ok": False, "error": f"invalid media action: {action!r} (use pause, play, toggle, next, previous)"}
+    if dry_run:
+        return {"ok": True, "dry_run": True, "media": val, "note": f"would {val} media"}
+
+    sp_cmd, mu_cmd = cmd_pair
+    if val in {"pause", "stop"}:
+        # Prefer pausing whichever player is actively playing; fall back to any running player.
+        script = (
+            'if application "Spotify" is running then\n'
+            '  tell application "Spotify"\n'
+            '    if player state is playing then\n'
+            '      pause\n'
+            '      return "Spotify"\n'
+            '    end if\n'
+            '  end tell\n'
+            'end if\n'
+            'if application "Music" is running then\n'
+            '  tell application "Music"\n'
+            '    if player state is playing then\n'
+            '      pause\n'
+            '      return "Music"\n'
+            '    end if\n'
+            '  end tell\n'
+            'end if\n'
+            'if application "Spotify" is running then\n'
+            '  tell application "Spotify" to pause\n'
+            '  return "Spotify"\n'
+            'end if\n'
+            'if application "Music" is running then\n'
+            '  tell application "Music" to pause\n'
+            '  return "Music"\n'
+            'end if\n'
+            'return "none"'
+        )
+    else:
+        script = (
+            'if application "Spotify" is running then\n'
+            f'  tell application "Spotify" to {sp_cmd}\n'
+            '  return "Spotify"\n'
+            'else if application "Music" is running then\n'
+            f'  tell application "Music" to {mu_cmd}\n'
+            '  return "Music"\n'
+            'end if\n'
+            'return "none"'
+        )
+    proc = await asyncio.create_subprocess_exec(
+        "osascript", "-e", script,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+    if proc.returncode == 0:
+        app = stdout.decode("utf-8", errors="replace").strip()
+        if app == "none":
+            return {"ok": False, "error": "no Spotify or Music app running"}
+        return {"ok": True, "media": val, "app": app}
+    return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "media control failed"}

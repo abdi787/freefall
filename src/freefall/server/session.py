@@ -373,6 +373,7 @@ class Session:
             provider=get_provider(provider or cfg.provider, cfg),
             decider=decision,
             done_verifier=done_verifier,
+            ax_query=(self.ax_query if planning and "ax.query" in self.capabilities else None),
             ring=self.ring,
             executor=sink,
             clock=self.clock,

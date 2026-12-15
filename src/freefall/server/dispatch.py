@@ -136,7 +136,7 @@ class WireSink(Executor):
             if s.mode != "dry-run":
                 await asyncio.sleep(cmd.args["ms"] / 1000.0)
             return ExecResult(cmd, posted_t=s.clock.now())
-        if cmd.verb in ("open_app", "close_app", "open_url", "volume"):
+        if cmd.verb in ("open_app", "close_app", "open_url", "volume", "media"):
             s.validate_mode(s.mode)
             dry = s.mode == "dry-run"
             await s.label("Working")
@@ -147,8 +147,10 @@ class WireSink(Executor):
                 res = await macos_act.close_app(text, dry_run=dry)
             elif cmd.verb == "open_url":
                 res = await macos_act.open_url_or_file(text, dry_run=dry)
-            else:
+            elif cmd.verb == "volume":
                 res = await macos_act.set_volume(text, dry_run=dry)
+            else:
+                res = await macos_act.media_control(text, dry_run=dry)
             if not res.get("ok"):
                 return ExecResult(cmd, error=str(res.get("error") or f"{cmd.verb} failed"))
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
@@ -214,7 +216,7 @@ class SessionBrain(Brain):
                 error is not None
                 and error != "dry_run_only"
                 and timing.extra.get("verdict") != "deny"
-                and cmd.verb in ("open_app", "close_app", "open_url", "volume")
+                and cmd.verb in ("open_app", "close_app", "open_url", "volume", "media")
             )
             self.interrupt("recoverable_error" if recoverable else "command rejected")
             if error == "stale_target":
