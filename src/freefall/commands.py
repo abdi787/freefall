@@ -26,17 +26,19 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
     "wait", "inspect", "say", "done", "task", "note", "point",
+    "open_app", "close_app", "open_url", "volume",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
     "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
     "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
     "finish": "done", "write": "type",
+    "open_file": "open_url", "set_volume": "volume",
 }
 # Commands that change the outside world (used by safety and timing).
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"}
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open_app", "close_app", "open_url", "volume"}
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
-STRING_VERBS = {"type", "say", "done", "note", "point"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open_app", "close_app", "open_url", "volume"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
@@ -148,8 +150,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if rest.startswith(":"):
             rest = rest[1:].strip()
         text = _unquote(rest)
-        if verb in {"type"} and not text:
-            return bad("type needs text")
+        if verb in {"type", "open_app", "close_app", "open_url", "volume"} and not text:
+            return bad(f"{verb} needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):

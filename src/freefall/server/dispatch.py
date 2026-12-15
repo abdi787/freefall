@@ -4,6 +4,7 @@ import uuid
 from io import BytesIO
 
 from PIL import Image
+from ..act import macos as macos_act
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
@@ -56,6 +57,8 @@ class WireGate(SafetyGate):
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
+            mode=cfg.risk_check,
+            allow_drag=cfg.allow_drag,
         )
 
         self.held = session.held
@@ -122,6 +125,23 @@ class WireSink(Executor):
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
+        if cmd.verb in ("open_app", "close_app", "open_url", "volume"):
+            s.validate_mode(s.mode)
+            dry = s.mode == "dry-run"
+            await s.label("Working")
+            text = cmd.args["text"]
+            if cmd.verb == "open_app":
+                res = await macos_act.open_app(text, dry_run=dry)
+            elif cmd.verb == "close_app":
+                res = await macos_act.close_app(text, dry_run=dry)
+            elif cmd.verb == "open_url":
+                res = await macos_act.open_url_or_file(text, dry_run=dry)
+            else:
+                res = await macos_act.set_volume(text, dry_run=dry)
+            if not res.get("ok"):
+                return ExecResult(cmd, error=str(res.get("error") or f"{cmd.verb} failed"))
+            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            return ExecResult(cmd, posted_t=s.clock.now())
         if s.local:
             return await super().execute(cmd, frame)
         s.validate_mode(s.mode)
@@ -173,11 +193,17 @@ class SessionBrain(Brain):
         error = timing.extra.get("error")
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
-            self.interrupt("command rejected")
+            recoverable = (
+                error is not None
+                and error != "dry_run_only"
+                and timing.extra.get("verdict") != "deny"
+                and cmd.verb in ("open_app", "close_app", "open_url", "volume")
+            )
+            self.interrupt("recoverable_error" if recoverable else "command rejected")
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            else:
+            elif not recoverable:
                 self.killswitch.trigger("command failed or denied")
 
     async def report(self, timing):

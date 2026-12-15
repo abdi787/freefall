@@ -77,6 +77,7 @@ class SafetyGate:
         levels: int = 5,
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
+        allow_drag: bool = False,
     ):
         self.decider = decider
         self.fallback = LocalDecider()
@@ -86,12 +87,13 @@ class SafetyGate:
         self.levels = levels
         self.confirm = confirm
         self.live = live
+        self.allow_drag = allow_drag
         self.held: set[str] = set()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
-        if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
+        if (cmd.verb == "drag" and not self.allow_drag) or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":
             keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k

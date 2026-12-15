@@ -23,38 +23,39 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
+from ..act import macos as macos_act
 from ..commands import POINTER, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = """You are Freefall, a fast, direct voice-and-screen operator on the user's Mac. You hear the user live and see their screen continuously.
+LIVE_PROMPT = """You are Freefall, a fast, silent, direct voice-and-screen operator on the user's Mac. You hear the user live and see their screen continuously.
 
 Rules (strict):
-1. ACT FIRST, ONE TOOL AT A TIME: Call ONE tool immediately as soon as the user's intent is clear, then wait for its result before speaking or calling another tool. Never call the same tool twice in a row.
-2. NEVER LIE ABOUT RESULTS: Only confirm an action succeeded after the tool returns ok=true. If a tool fails, state the exact reason in <= 6 words.
-3. ULTRA-SHORT SINGLE REPLY: Speak ONCE per user request in 2–6 crisp words (e.g. "Opened VS Code.", "Closed WhatsApp.", "Done."). Never repeat yourself, no filler, never read coordinates aloud.
-4. USE THE RIGHT TOOL:
-   - To launch or focus any macOS app, ALWAYS call open_app(name).
-   - To quit/close any macOS app, ALWAYS call close_app(name) (never try cmd+q or clicking the top menu bar).
-   - To open a specific file, folder, or website URL (e.g. "open tetris.html", "open Downloads", "open https://x.com", "open pddtest_questions.json in VS Code"), ALWAYS call open_file(path, app) first — it searches ~/Downloads, ~/Desktop, ~/Documents and opens http/https URLs directly.
-   - For UI interaction inside a visible window, call act(lines) using @"target" descriptions (or find refs @t1). NEVER write raw pixel coordinates (they are rejected).
-   - macOS tips: in Finder, press cmd+o or double @"filename" to open a file (NEVER press enter in Finder — Enter renames!). Always use "~/" (e.g. "~/Downloads") instead of guessing "/Users/...". Add "wait 250" between clicking a menu and clicking a menu item. For browser games, check visible controls (usually left/right/down/up/space).
-   - To scroll: use `scroll @"target" 0 300` (down) or `scroll @"target" 0 -300` (up), or `scroll down` / `scroll up`.
-   - To fill a field: click @"the field", type "text", press enter.
+1. ACT FIRST, ONE TOOL AT A TIME: Call ONE tool immediately as soon as the user's intent is clear, then wait for its result before calling another tool. Never call the same tool twice in a row. Never spam multiple URLs for one request.
+2. DELEGATE MULTI-STEP TASKS IMMEDIATELY: For any multi-step goal (e.g. "draw a red circle in Figma", "find X and open their latest video", "make the frame 1000 by 1000", "open an app and do several actions inside it"), immediately call task(op="delegate", text="<full user goal>") so the autonomous planner completes the whole chain silently until done! If the user says "stop" or "cancel", call task(op="stop").
+3. ULTRA-SHORT / SILENT REPLY: Keep replies minimal (1–4 words) or silent. Never repeat yourself, never narrate intermediate steps, never lie about results.
+4. USE THE RIGHT TOOL FOR FAST 1-STEP ACTIONS:
+   - Launch/focus/unminimize an app: open_app(name).
+   - Quit/close an app: close_app(name).
+   - Change Mac volume: set_volume(action) with "up", "down", "mute", "unmute", or "0".."100" (NEVER press F11/F12).
+   - Open ONE file, folder, or https:// URL: open_file(path, app).
+   - Simple 1-step click/type inside a visible window: act(lines) using @"target" descriptions (or find refs @t1). NEVER write raw pixel coordinates.
+   - To scroll: `scroll @"target" 0 300` (down) or `scroll @"target" 0 -300` (up), or `scroll down` / `scroll up`.
 
 Tools:
-- open_app(name): launch or focus a macOS app by name (e.g. "Visual Studio Code", "Safari", "Google Chrome", "Terminal", "Finder").
-- close_app(name): gracefully quit a running macOS app by name (e.g. "Visual Studio Code", "WhatsApp", "Safari").
-- open_file(path, app): open a file, folder, or https:// URL (auto-searches ~/Downloads, ~/Desktop, ~/Documents); optionally specify app (e.g. "Visual Studio Code").
-- act(lines): run Freefall command lines in order, one per item:
+- open_app(name): launch, focus, or unminimize a macOS app by name.
+- close_app(name): gracefully quit a running macOS app by name.
+- open_file(path, app): open a file, folder, or https:// URL (auto-searches ~/Downloads, ~/Desktop, ~/Documents).
+- set_volume(action): set Mac output volume ("up", "down", "mute", "unmute", or "0".."100").
+- act(lines): run Freefall command lines in order:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 300
     type "text"        press enter         press cmd+a       wait 300
 - find(target): locate a visible UI element and return a ref like t1.
 - check(question): yes/no check about the current screen.
-- say(text): show a short message on screen (only when the user must read it).
-- task(op, text): op "delegate" hands long multi-step jobs to the planner, "add" notes a task, "status" lists tasks, "stop" cancels the delegated job.
+- say(text): show a short message on screen (only when needed).
+- task(op, text): op "delegate" runs any multi-step goal autonomously to completion, "add" notes a task, "status" lists tasks, "stop" cancels the delegated job.
 
 Spelled letters ("J E V") mean that exact word."""
 
@@ -79,14 +80,25 @@ TOOLS = [
     ),
     ToolSpec(
         "open_file",
-        "Open a file or folder by path or filename (auto-searches ~/Downloads, ~/Desktop, ~/Documents). Optional app name (e.g. 'Visual Studio Code').",
+        "Open a file, folder, or https:// URL (auto-searches ~/Downloads, ~/Desktop, ~/Documents). Optional app name.",
         {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File/folder path (supports ~/) or filename to search for."},
+                "path": {"type": "string", "description": "File/folder path (supports ~/) or https:// URL."},
                 "app": {"type": "string", "description": "Optional macOS application name to open the file with."},
             },
             "required": ["path"],
+        },
+    ),
+    ToolSpec(
+        "set_volume",
+        "Adjust macOS output volume: 'up', 'down', 'mute', 'unmute', or a level 0-100.",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "One of: up, down, mute, unmute, or 0-100."},
+            },
+            "required": ["action"],
         },
     ),
     ToolSpec(
@@ -218,6 +230,7 @@ class LiveAgent:
         self._last_tool_sig: tuple[str, str] | None = None
         self._last_tool_at: float = -1e9
         self._last_tool_done_at: float = -1e9
+        self._recent_urls: list[float] = []
 
     def _log(self, kind: str, **fields: Any) -> None:
         tel = getattr(self.s, "telemetry", None)
@@ -361,7 +374,8 @@ class LiveAgent:
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            await s.emit_media(3, ev.audio)
+            if not getattr(s.cfg, "live_mute", False):
+                await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
@@ -403,6 +417,7 @@ class LiveAgent:
             "open_app": self.tool_open_app,
             "close_app": self.tool_close_app,
             "open_file": self.tool_open_file,
+            "set_volume": self.tool_set_volume,
             "act": self.tool_act,
             "find": self.tool_find,
             "check": self.tool_check,
@@ -560,145 +575,35 @@ class LiveAgent:
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
 
     async def tool_open_app(self, name: str = "") -> dict:
-        app = name.strip()
-        if not app or app.startswith("-") or "/" in app or "\x00" in app or len(app) > 80:
-            return {"ok": False, "error": "invalid app name"}
-        if self.s.mode == "dry-run":
-            return {"ok": True, "dry_run": True, "note": f"would open {app}"}
-        aliases = {
-            "vs code": "Visual Studio Code",
-            "vscode": "Visual Studio Code",
-            "chrome": "Google Chrome",
-        }
-        candidates = [aliases.get(app.lower(), app)]
-        if candidates[0] != app:
-            candidates.append(app)
-        last_err = ""
-        for cand in candidates:
-            proc = await asyncio.create_subprocess_exec(
-                "open", "-a", cand,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-            if proc.returncode == 0:
-                self.last_act_t = self.s.clock.now()
-                return {"ok": True, "opened": cand}
-            last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
-        return {"ok": False, "error": last_err or f"could not open {app}"}
+        res = await macos_act.open_app(name, dry_run=self.s.mode == "dry-run")
+        if res.get("ok") and not res.get("dry_run"):
+            self.last_act_t = self.s.clock.now()
+        return res
 
     async def tool_close_app(self, name: str = "") -> dict:
-        app = name.strip()
-        if not app or app.startswith("-") or "/" in app or "\x00" in app or len(app) > 80:
-            return {"ok": False, "error": "invalid app name"}
-        if self.s.mode == "dry-run":
-            return {"ok": True, "dry_run": True, "note": f"would quit {app}"}
-        aliases = {
-            "vs code": "Visual Studio Code",
-            "vscode": "Visual Studio Code",
-            "chrome": "Google Chrome",
-        }
-        candidates = [aliases.get(app.lower(), app)]
-        if candidates[0] != app:
-            candidates.append(app)
-        script = "on run argv\ntell application (item 1 of argv) to quit\nend run"
-        last_err = ""
-        for cand in candidates:
-            proc = await asyncio.create_subprocess_exec(
-                "osascript", "-e", script, cand,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-            if proc.returncode == 0:
-                self.last_act_t = self.s.clock.now()
-                return {"ok": True, "closed": cand}
-            last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
-        return {"ok": False, "error": last_err or f"could not close {app}"}
+        res = await macos_act.close_app(name, dry_run=self.s.mode == "dry-run")
+        if res.get("ok") and not res.get("dry_run"):
+            self.last_act_t = self.s.clock.now()
+        return res
+
+    async def tool_set_volume(self, action: str = "") -> dict:
+        res = await macos_act.set_volume(action, dry_run=self.s.mode == "dry-run")
+        if res.get("ok") and not res.get("dry_run"):
+            self.last_act_t = self.s.clock.now()
+        return res
 
     async def tool_open_file(self, path: str = "", app: str = "") -> dict:
-        from pathlib import Path
-
         raw = path.strip()
-        if not raw or "\x00" in raw or len(raw) > 300:
-            return {"ok": False, "error": "invalid path"}
-        if self.s.mode == "dry-run":
-            return {"ok": True, "dry_run": True, "note": f"would open {raw}"}
-
-        # 0. Support web URLs directly (e.g. "https://x.com")
-        if raw.startswith(("http://", "https://")):
-            cmd = ["open"]
-            app_name = app.strip()
-            if app_name and not app_name.startswith("-") and "/" not in app_name and "\x00" not in app_name:
-                aliases = {"chrome": "Google Chrome", "brave": "Brave Browser"}
-                cmd += ["-a", aliases.get(app_name.lower(), app_name)]
-            cmd.append(raw)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-            if proc.returncode == 0:
-                self.last_act_t = self.s.clock.now()
-                return {"ok": True, "opened": raw, "app": app_name or "default"}
-            return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "open failed"}
-
-        # 1. Direct path check (supports ~/)
-        target: Path | None = None
-        direct = Path(raw).expanduser()
-        if direct.exists():
-            target = direct
-        else:
-            # 2. Search common user folders by exact, case-insensitive, or token match
-            home = Path.home()
-            norm = re.sub(r"[^a-z0-9]+", "", raw.lower())
-            roots = [home / "Downloads", home / "Desktop", home / "Documents", home]
-            best: tuple[int, Path] | None = None
-            for root in roots:
-                if not root.is_dir():
-                    continue
-                try:
-                    entries = list(root.iterdir())
-                except OSError:
-                    continue
-                for entry in entries:
-                    name_low = entry.name.lower()
-                    entry_norm = re.sub(r"[^a-z0-9]+", "", name_low)
-                    if name_low == raw.lower():
-                        best = (3, entry)
-                        break
-                    if norm and entry_norm == norm:
-                        best = (2, entry) if best is None or 2 > best[0] else best
-                    elif norm and norm in entry_norm:
-                        best = (1, entry) if best is None or 1 > best[0] else best
-                if best and best[0] == 3:
-                    break
-            if best:
-                target = best[1]
-
-        if target is None:
-            return {"ok": False, "error": f"file not found: {raw}"}
-
-        cmd = ["open"]
-        app_name = app.strip()
-        if app_name:
-            if app_name.startswith("-") or "/" in app_name or "\x00" in app_name:
-                return {"ok": False, "error": "invalid app name"}
-            aliases = {"vs code": "Visual Studio Code", "vscode": "Visual Studio Code", "chrome": "Google Chrome"}
-            cmd += ["-a", aliases.get(app_name.lower(), app_name)]
-        cmd.append(str(target))
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        if proc.returncode == 0:
+        if raw.startswith(("http://", "https://")) and self.s.mode != "dry-run":
+            now = self.s.clock.now()
+            self._recent_urls = [t for t in self._recent_urls if now - t < 4.0]
+            if len(self._recent_urls) >= 2:
+                return {"ok": False, "error": "rate_limited: wait before opening more URLs; interact with the open tab instead"}
+            self._recent_urls.append(now)
+        res = await macos_act.open_url_or_file(path, app, dry_run=self.s.mode == "dry-run")
+        if res.get("ok") and not res.get("dry_run"):
             self.last_act_t = self.s.clock.now()
-            return {"ok": True, "opened": str(target), "app": app_name or "default"}
-        return {"ok": False, "error": stderr.decode("utf-8", errors="replace").strip()[:200] or "open failed"}
+        return res
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])

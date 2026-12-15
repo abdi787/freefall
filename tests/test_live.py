@@ -112,7 +112,7 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "open_file", "act", "find", "check", "say", "task"}
+    assert {t["name"] for t in s["tools"]} == {"open_app", "close_app", "open_file", "set_volume", "act", "find", "check", "say", "task"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 
@@ -359,3 +359,94 @@ def test_live_open_close_file_and_dedupe():
     asyncio.run(run())
     assert len(backend.results) == 2
     assert backend.results[1][1].get("deduplicated") is True
+
+
+def test_match_ax_rejects_one_char_prefix_and_tab_bar_hijack():
+    chrome_tab = {"role": "AXTab", "title": "Home / X", "x": 100, "y": 40, "w": 180, "h": 30}
+    other = {"role": "AXButton", "title": "Window", "x": 400, "y": 700, "w": 80, "h": 24}
+    # "H input" / "W input" must NOT prefix-match "Home / X" or "Window"
+    assert match_ax("H input", [chrome_tab, other]) is None
+    assert match_ax("W input", [chrome_tab, other]) is None
+    # "Home" must NOT hijack browser tab "Home / X" when page content isn't in AX
+    assert match_ax("Home", [chrome_tab]) is None
+    # Asking explicitly for the tab or exact title still works
+    assert match_ax("X tab", [chrome_tab]) is not None
+    assert match_ax("Home / X", [chrome_tab]) is not None
+
+
+def test_planner_os_commands_volume_allow_drag_and_live_mute():
+    from freefall.commands import Command, parse_line
+    from freefall.decide.fake import FakeDecider
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.resolve import Resolver
+    from freefall.safety.gate import SafetyGate
+
+    c1 = parse_line('open_app "Figma"')
+    c2 = parse_line('close_app "Spotify"')
+    c3 = parse_line('open_url "https://www.figma.com"')
+    c4 = parse_line('volume "down"')
+    assert isinstance(c1, Command) and c1.verb == "open_app" and c1.args["text"] == "Figma"
+    assert isinstance(c2, Command) and c2.verb == "close_app" and c2.args["text"] == "Spotify"
+    assert isinstance(c3, Command) and c3.verb == "open_url" and c3.args["text"] == "https://www.figma.com"
+    assert isinstance(c4, Command) and c4.verb == "volume" and c4.args["text"] == "down"
+
+    # allow_drag lets drag run without confirm when configured
+    drag = parse_line("drag 10 20 100 200")
+    assert SafetyGate(allow_drag=False).rule_check(drag).action == "confirm"
+    assert SafetyGate(allow_drag=True).rule_check(drag) is None
+
+    # set_volume dry-run & live_mute suppresses audio_out
+    s, _ = local_session()
+    s.mode = "dry-run"
+    s.cfg.live_mute = True
+    emitted_media = []
+
+    async def fake_emit_media(kind, payload):
+        emitted_media.append((kind, payload))
+
+    s.emit_media = fake_emit_media
+    a = LiveAgent(s, FakeLiveBackend([]), Resolver(None, None, lambda: None), FakeDecider())
+
+    async def run():
+        v_ok = await a.tool_set_volume("down")
+        v_num = await a.tool_set_volume("45")
+        v_bad = await a.tool_set_volume("999")
+        assert v_ok["ok"] and v_ok["dry_run"]
+        assert v_num["ok"] and v_num["volume"] == "45"
+        assert not v_bad["ok"]
+        await a._on_event(LiveEvent("audio_out", audio=b"\x01\x02"))
+
+    asyncio.run(run())
+    assert emitted_media == []
+
+
+def test_planner_recovers_when_open_app_fails(monkeypatch):
+    from freefall.providers.fake import FakeProvider
+    from freefall.server.session import Session
+
+    s = Session(Config(provider="gemini:gemini-3.5-flash-lite", decider="local", max_turns=3))
+    s.mode = "drive"
+    s.modes = {"dry-run", "drive"}
+    s.consent = True
+    s.ring.push(Frame(jpeg(640, 400), 640, 400, 0.0), seq=1)
+
+    async def fake_open_app(name, *, dry_run=False):
+        return {"ok": False, "error": f"Unable to find application named '{name}'"}
+
+    opened_urls = []
+
+    async def fake_open_url(path, app="", *, dry_run=False):
+        opened_urls.append(path)
+        return {"ok": True, "opened": path}
+
+    monkeypatch.setattr("freefall.act.macos.open_app", fake_open_app)
+    monkeypatch.setattr("freefall.act.macos.open_url_or_file", fake_open_url)
+    planner = FakeProvider(script=['open_app "Figma"\n', 'open_url "https://www.figma.com"\ndone "Opened Figma web"\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    b = s.brain(planning=True)
+    res = asyncio.run(b.run("Draw a red circle in Figma"))
+    assert res.status == "done"
+    assert opened_urls == ["https://www.figma.com"]
+    assert not b.killswitch.stopped
