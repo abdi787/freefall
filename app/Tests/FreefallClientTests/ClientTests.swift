@@ -449,11 +449,13 @@ import Testing
     }
 
     @Test func bubbleTypesOnThenFades() {
-        let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 0)
-        #expect(b.visible(at: 0.1) < b.text.count)
-        #expect(b.visible(at: 1.0) == b.text.count)
-        #expect(b.opacity(at: 1.0) == 1)
-        #expect(b.expired(at: 10))
+        let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 10)
+        #expect(b.visible(at: 0) == 0)
+        #expect(b.visible(at: 9.98) == 0)
+        #expect(b.visible(at: 10.1) < b.text.count)
+        #expect(b.visible(at: 11.0) == b.text.count)
+        #expect(b.opacity(at: 11.0) == 1)
+        #expect(b.expired(at: 20))
     }
 
     @Test func keyboardLayoutResolvesNamedKeysToFixedCodes() {
