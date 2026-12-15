@@ -172,10 +172,16 @@ class LiveAgent:
         self.user_text = ""
         self.closed = False
 
+    def _log(self, kind: str, **fields: Any) -> None:
+        tel = getattr(self.s, "telemetry", None)
+        if tel is not None:
+            tel.event(kind, **fields)
+
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
+        self._log("live_start", provider=self.backend.name, mode=self.s.mode, target_app=self.s.target_app)
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
@@ -189,6 +195,16 @@ class LiveAgent:
             t.cancel()
         await asyncio.gather(*self.loops, return_exceptions=True)
         await self.backend.close()
+        self._log(
+            "live_stop",
+            provider=self.backend.name,
+            frames_sent=self.metrics.frames_sent,
+            frames_skipped=self.metrics.frames_skipped,
+            audio_s=round(self.metrics.audio_s, 2),
+            tool_calls=len(self.metrics.tool_calls),
+            interrupts=self.metrics.interrupts,
+            errors=self.metrics.errors[-10:],
+        )
 
     def cancel_tools(self) -> None:
         for t in list(self.tasks):
@@ -286,6 +302,8 @@ class LiveAgent:
         elif ev.kind == "transcript_in":
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
+            if ev.final and self.user_text.strip():
+                self._log("live_user", text=self.user_text[-400:])
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
         elif ev.kind == "transcript_out":
             self.agent_text += ev.text
@@ -297,20 +315,25 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+            elif self.user_text.strip():
+                self._log("live_user", text=self.user_text[-400:])
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             self.metrics.interrupts += 1
+            self._log("live_interrupted", partial_agent=self.agent_text[-400:])
             self.agent_text = ""
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
+                self._log("live_agent", text=self.agent_text[-400:])
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            self._log("live_error", error=ev.text[:300])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -331,6 +354,7 @@ class LiveAgent:
         self.last_tool_t = done
         self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))})
         self.trace.append({"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result})
+        self._log("live_tool", name=ev.name, args=ev.args, result=result, ok=bool(result.get("ok", True)), ms=round((done - t0) * 1000))
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:

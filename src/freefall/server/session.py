@@ -69,6 +69,7 @@ class Session:
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+            self.telemetry.event("session_open", provider=cfg.provider, decider=cfg.decider, stt=cfg.stt, live_provider=cfg.live_provider)
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -216,10 +217,14 @@ class Session:
     async def listen(self, pcm):
         try:
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            if self.telemetry:
+                self.telemetry.event("stt_transcript", stt=self.cfg.stt, text=text[:400])
             if text.strip() and not self.guard_tripped():
                 await self.start(text)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
+            if self.telemetry:
+                self.telemetry.event("stt_error", stt=self.cfg.stt, error=self.last_error)
             await self.emit(
                 "error", code="audio", message="Cannot transcribe or start task"
             )
@@ -385,7 +390,7 @@ class Session:
             raise
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
-            self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode, text=text[:400])
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.plan(b, t))
