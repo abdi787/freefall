@@ -47,8 +47,8 @@ INTERACTIVE = TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "
 
 def words(text: str) -> list[str]:
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
-        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    for w in re.findall(r"[^\W_]+", text.lower()):
+        out.append(w[:-1] if len(w) > 3 and w.isascii() and w.endswith("s") and not w.endswith("ss") else w)
     return out
 
 
@@ -148,10 +148,12 @@ class ProviderGrounder:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self.last_error: str | None = None
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
         from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
 
+        self.last_error = None
         grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
         units = (f"on a 0-{GRID} grid (0 0 top-left, {GRID} {GRID} bottom-right)" if grid
                  else f"in screenshot pixels (the screenshot is {frame.width}x{frame.height})")
@@ -162,7 +164,7 @@ class ProviderGrounder:
         msgs = [Message("system", "You are a GUI grounding model. Output one command line only."), Message("user", prompt)]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=60):
+        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=160):
             text += chunk
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
@@ -234,12 +236,17 @@ class Resolver:
             return None
         return usable[options.index(a.choice)] if a.choice in options else None
 
+    @staticmethod
+    def _ax_sig(cands: list[dict]) -> tuple:
+        return tuple((c.get("role"), c.get("title"), c.get("x"), c.get("y")) for c in cands[:60])
+
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
-        """AX first (retrying briefly: the element may be about to appear),
+        """AX first (retrying briefly only if the AX tree is changing),
         then the grounder."""
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
+        prev_sig: tuple | None = None
         while self.ax_query is not None:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
@@ -249,9 +256,15 @@ class Resolver:
                 c, s = m
                 self.stats["ax"] += 1
                 return self._found(c, "ax", t0, s)
+            sig = self._ax_sig(cands)
+            # If the AX tree didn't change between two polls (or wait_s == 0),
+            # jump straight to the grounder instead of burning 1.5 s polling.
+            if wait_s <= 0 or (prev_sig is not None and sig == prev_sig):
+                break
+            prev_sig = sig
             if time.perf_counter() >= deadline:
                 break
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(min(0.2, max(0.0, deadline - time.perf_counter())))
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
@@ -261,7 +274,8 @@ class Resolver:
         if self.grounder is not None and frame is not None:
             try:
                 pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
-            except Exception:
+            except Exception as exc:
+                self.grounder.last_error = f"{type(exc).__name__}: {exc}"[:200]
                 pt = None
             if pt:
                 self.stats["grounder"] += 1

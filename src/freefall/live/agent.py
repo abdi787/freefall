@@ -38,17 +38,18 @@ Rules (strict):
 4. USE THE RIGHT TOOL:
    - To launch or focus any macOS app, ALWAYS call open_app(name).
    - To quit/close any macOS app, ALWAYS call close_app(name) (never try cmd+q or clicking the top menu bar).
-   - To open a specific file or folder (e.g. "open tetris.html", "open Downloads", "open pddtest_questions.json in VS Code"), ALWAYS call open_file(path, app) first — it searches ~/Downloads, ~/Desktop, ~/Documents automatically.
-   - For UI interaction inside a visible window, call act(lines) using @"target" descriptions (or find refs @t1). Never invent pixel coordinates.
-   - macOS tips: in Finder, press cmd+o or double @"filename" to open a file (NEVER press enter in Finder — Enter renames!). Always use "~/" (e.g. "~/Downloads") instead of guessing "/Users/...". Add "wait 250" between clicking a menu and clicking a menu item.
+   - To open a specific file, folder, or website URL (e.g. "open tetris.html", "open Downloads", "open https://x.com", "open pddtest_questions.json in VS Code"), ALWAYS call open_file(path, app) first — it searches ~/Downloads, ~/Desktop, ~/Documents and opens http/https URLs directly.
+   - For UI interaction inside a visible window, call act(lines) using @"target" descriptions (or find refs @t1). NEVER write raw pixel coordinates (they are rejected).
+   - macOS tips: in Finder, press cmd+o or double @"filename" to open a file (NEVER press enter in Finder — Enter renames!). Always use "~/" (e.g. "~/Downloads") instead of guessing "/Users/...". Add "wait 250" between clicking a menu and clicking a menu item. For browser games, check visible controls (usually left/right/down/up/space).
+   - To scroll: use `scroll @"target" 0 300` (down) or `scroll @"target" 0 -300` (up), or `scroll down` / `scroll up`.
    - To fill a field: click @"the field", type "text", press enter.
 
 Tools:
 - open_app(name): launch or focus a macOS app by name (e.g. "Visual Studio Code", "Safari", "Google Chrome", "Terminal", "Finder").
 - close_app(name): gracefully quit a running macOS app by name (e.g. "Visual Studio Code", "WhatsApp", "Safari").
-- open_file(path, app): open a file or folder by path or filename (auto-searches ~/Downloads, ~/Desktop, ~/Documents); optionally specify app (e.g. "Visual Studio Code").
+- open_file(path, app): open a file, folder, or https:// URL (auto-searches ~/Downloads, ~/Desktop, ~/Documents); optionally specify app (e.g. "Visual Studio Code").
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 300
     type "text"        press enter         press cmd+a       wait 300
 - find(target): locate a visible UI element and return a ref like t1.
 - check(question): yes/no check about the current screen.
@@ -440,30 +441,69 @@ class LiveAgent:
         await self.s.emit("ink.draw", shape="circle", params={"x": f.x - 14, "y": f.y - 14, "w": 28, "h": 28}, color="#4285ff", ttl_ms=900)
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
-    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
-        # Tolerate minor LLM verb/scroll quirks seen in live sessions.
-        line = re.sub(r"^pressed\s+", "press ", line, flags=re.I)
-        line = re.sub(
-            r"^(scroll\s+(?:@\"[^\"]+\"|@'[^']+'|@t\d+|\d+\s+\d+)\s+)(?:down|up)\s+",
-            r"\1",
-            line,
+    def _normalize_line(self, line: str, frame: Frame | None) -> str:
+        """Normalize common LLM syntax quirks into strict Freefall grammar."""
+        s = line.strip()
+        # `pressed enter` -> `press enter`
+        s = re.sub(r"^pressed\s+", "press ", s, flags=re.I)
+        # Missing `@` before quoted target: `double "tetris.html"` -> `double @"tetris.html"`
+        s = re.sub(r'^(click|double|move|scroll)\s+("[^"]+"|\'[^\']+\')', r"\1 @\2", s, flags=re.I)
+        # `scroll <target> down|up [DX] [DY]` -> `scroll <target> DX DY`
+        m_t = re.match(
+            r'^(scroll)\s+(@(?:"[^"]+"|\'[^\']+\'|t\d+)|\d+\s+\d+)\s+(down|up)(?:\s+(-?\d+)(?:\s+(-?\d+))?)?$',
+            s,
             flags=re.I,
         )
+        if m_t:
+            _, tgt, direction, n1, n2 = m_t.groups()
+            if n1 is not None and n2 is not None:
+                dx, dy = int(n1), int(n2)
+            elif n1 is not None:
+                dx, dy = 0, int(n1)
+            else:
+                dx, dy = 0, 300
+            if abs(dy) <= 20 and dy != 0:
+                dy *= 40  # convert line count to pixels
+            dy = abs(dy) if direction.lower() == "down" else -abs(dy)
+            return f"scroll {tgt} {dx} {dy}"
+        # Bare `scroll down|up [DX] [DY]` (no target) -> scroll at frame center
+        m_b = re.match(r"^scroll\s+(down|up)(?:\s+(-?\d+)(?:\s+(-?\d+))?)?$", s, flags=re.I)
+        if m_b and frame is not None:
+            direction, n1, n2 = m_b.groups()
+            if n1 is not None and n2 is not None:
+                dx, dy = int(n1), int(n2)
+            elif n1 is not None:
+                dx, dy = 0, int(n1)
+            else:
+                dx, dy = 0, 300
+            if abs(dy) <= 20 and dy != 0:
+                dy *= 40
+            dy = abs(dy) if direction.lower() == "down" else -abs(dy)
+            cx, cy = frame.width // 2, frame.height // 2
+            self._ref(Found(cx, cy, "screen center", "center", 0.0))
+            return f"scroll {cx} {cy} {dx} {dy}"
+        return s
+
+    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
+        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        frame = self.s.ring.newest()
+        line = self._normalize_line(line, frame)
         m = REF.search(line)
         if m:
             desc = m.group(1) or m.group(2)
             if desc:
-                f = await self.resolver.find(desc)
+                recent_act = self.last_act_t is not None and (self.s.clock.now() - self.last_act_t) < 1.5
+                f = await self.resolver.find(desc, wait_s=0.8 if recent_act else 0.0)
                 if f is None:
-                    return None, f"could not find {desc!r} on screen"
+                    g_err = getattr(self.resolver.grounder, "last_error", None)
+                    extra = f" ({g_err})" if g_err else ""
+                    return None, f"could not find {desc!r} on screen{extra}"
                 self._ref(f)
             else:
                 f = self.refs.get(m.group(3))
                 if f is None:
                     return None, f"unknown ref {m.group(3)}"
             return line[: m.start()] + f"{f.x} {f.y}" + line[m.end():], None
-        frame = self.s.ring.newest()
         p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
@@ -473,7 +513,7 @@ class LiveAgent:
             x, y = p.args.get("x", p.args.get("x1")), p.args.get("y", p.args.get("y1"))
             near = any(abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values())
             if not near:
-                return None, f"{line!r}: use @\"description\" or a find ref, not raw coordinates"
+                return None, f'{line!r}: raw coordinates are blocked; use @"visible label" (e.g. click @"Send") or call find("...") first'
         return line, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:

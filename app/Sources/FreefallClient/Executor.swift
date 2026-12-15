@@ -184,6 +184,9 @@ public final class Executor {
                 }
             }
             let t = clock.now()
+            if poster is CGEventPoster, planned.contains(where: { $0.kind != .sleep }), !CGEventPoster.canPost {
+                return ExecOutcome(ok: false, error: PostError.noPostAccess.description, via: "none", planned: planned, cursor: cursor)
+            }
             do {
                 try postAll(planned, to: .system)
             } catch {

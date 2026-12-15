@@ -97,7 +97,7 @@ public final class BrainProcess {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cmd.executable)
-        p.arguments = cmd.arguments
+        p.arguments = cmd.arguments + ["--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
         var env = ProcessInfo.processInfo.environment
         for (k, v) in keys where !v.isEmpty { env[k] = v }
         env["PYTHONUNBUFFERED"] = "1"

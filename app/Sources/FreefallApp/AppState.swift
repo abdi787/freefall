@@ -276,6 +276,14 @@ final class AppState: ObservableObject {
         status = .connecting
         session = s
         s.start()
+        overlay.model.onStop = { [weak self, weak s] in
+            guard let self else { return }
+            if self.live && self.current == nil && s?.busy != true {
+                self.endLive(notify: true)
+            } else {
+                self.stop()
+            }
+        }
     }
 
     func ask(_ text: String) {

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import struct
 from pathlib import Path
@@ -92,8 +93,38 @@ class Hub:
             writer.close()
 
 
-async def serve(host, port, cfg):
+class _IgnoreEmptyProbeFilter(logging.Filter):
+    """Suppress noisy websockets tracebacks from TCP port-readiness probes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and record.exc_info[1] is not None:
+            exc = record.exc_info[1]
+            cause = getattr(exc, "__cause__", None)
+            if isinstance(cause, EOFError) and "0 bytes" in str(getattr(cause, "__cause__", cause)):
+                return False
+            if isinstance(cause, EOFError) and "connection closed while reading HTTP request line" in str(cause):
+                return False
+        return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+async def serve(host, port, cfg, *, parent_pid: int | None = None):
+    ws_logger = logging.getLogger("websockets.server")
+    ws_logger.addFilter(_IgnoreEmptyProbeFilter())
     hub = Hub(cfg)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None]):
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger):
         async with await asyncio.start_unix_server(hub.control, socket_path(port)):
-            await asyncio.Future()
+            if parent_pid is None:
+                await asyncio.Future()
+            else:
+                while _pid_alive(parent_pid):
+                    await asyncio.sleep(1.0)

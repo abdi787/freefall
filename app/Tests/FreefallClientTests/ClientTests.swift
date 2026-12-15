@@ -458,6 +458,18 @@ import Testing
         #expect(b.expired(at: 20))
     }
 
+    @Test func streamingSayShowsFullTextImmediatelyAndOverlayStyleDefaults() {
+        let m = BuddyModel()
+        #expect(m.overlayStyle == .buddy)
+        m.overlayStyle = .topCenter
+        #expect(m.overlayStyle == .topCenter)
+        m.streamSay("Hello world", final: false)
+        let b = try! #require(m.bubble)
+        #expect(b.instant)
+        #expect(b.visible(at: b.start - 0.1) == b.text.count)
+        #expect(b.visible(at: b.start) == b.text.count)
+    }
+
     @Test func keyboardLayoutResolvesNamedKeysToFixedCodes() {
         #expect(KeyboardLayout.shared.resolve("return") == 36)
         #expect(KeyboardLayout.shared.resolve("escape") == 53)

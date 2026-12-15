@@ -9,7 +9,7 @@ import QuartzCore
 /// "the second result") against these before it pays for a grounding model.
 public enum AXSearch {
     static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
-        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
+        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle", "AXMenuBarItem",
     ])
 
     /// The app AX may read. With a target set, only that target: the process
@@ -41,6 +41,9 @@ public enum AXSearch {
         let root = AXNode.application(pid: a.processIdentifier)
         var out: [AXElementInfo] = []
         var stack = root.allWindows
+        if let menuBar = root.node(kAXMenuBarAttribute) {
+            stack.append(menuBar)
+        }
         var seen = 0
         while let n = stack.popLast(), seen < maxNodes, out.count < limit {
             seen += 1

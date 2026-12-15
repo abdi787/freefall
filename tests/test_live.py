@@ -274,3 +274,88 @@ def test_make_backend_specs():
         assert "unknown live provider" in str(exc)
     else:
         raise AssertionError
+
+
+def test_resolve_unicode_and_fast_grounder_fallback():
+    from freefall.live.resolve import Resolver, match_ax
+
+    cands = [
+        {"role": "AXButton", "title": "Поиск", "x": 100, "y": 20, "w": 60, "h": 24},
+        {"role": "AXButton", "title": "Закрыть", "x": 200, "y": 20, "w": 60, "h": 24},
+    ]
+    matched = match_ax("кнопка Поиск", cands)
+    assert matched is not None and matched[0]["title"] == "Поиск"
+
+    ax_calls = 0
+
+    async def static_ax():
+        nonlocal ax_calls
+        ax_calls += 1
+        return cands
+
+    class StubGrounder:
+        name = "stub"
+        last_error = None
+
+        async def locate(self, target, frame):
+            return (320, 240)
+
+    r = Resolver(static_ax, StubGrounder(), lambda: Frame(jpeg(640, 480), 640, 480, 0.0))
+    found = asyncio.run(r.find("nonexistent button", wait_s=1.5))
+    assert found is not None and (found.x, found.y) == (320, 240)
+    # Must bail out immediately once static AX repeats instead of polling 6+ times
+    assert ax_calls <= 2
+
+
+def test_live_normalize_scroll_pressed_and_quotes():
+    from freefall.decide.fake import FakeDecider
+    from freefall.live.agent import LiveAgent
+    from freefall.live.resolve import Resolver
+
+    s, _ = local_session()
+    a = LiveAgent(s, FakeLiveBackend([]), Resolver(None, None, lambda: None), FakeDecider())
+    frame = Frame(jpeg(1280, 800), 1280, 800, 0.0)
+
+    assert a._normalize_line("pressed enter", frame) == "press enter"
+    assert a._normalize_line('double "tetris.html"', frame) == 'double @"tetris.html"'
+    assert a._normalize_line("scroll @t1 down 0 10", frame) == "scroll @t1 0 400"
+    assert a._normalize_line("scroll @t1 up 5", frame) == "scroll @t1 0 -200"
+    assert a._normalize_line("scroll down", frame) == "scroll 640 400 0 300"
+    assert a._normalize_line("scroll up 10", frame) == "scroll 640 400 0 -400"
+
+
+def test_live_open_close_file_and_dedupe():
+    from freefall.decide.fake import FakeDecider
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.resolve import Resolver
+
+    s, _ = local_session()
+    s.mode = "dry-run"
+    backend = FakeLiveBackend([])
+    a = LiveAgent(s, backend, Resolver(None, None, lambda: None), FakeDecider())
+
+    async def run():
+        r1 = await a.tool_open_app("Visual Studio Code")
+        r2 = await a.tool_close_app("WhatsApp")
+        r3 = await a.tool_open_file("https://x.com")
+        r4 = await a.tool_open_app("-bad-flag")
+        assert r1["ok"] and r1["dry_run"]
+        assert r2["ok"] and r2["dry_run"]
+        assert r3["ok"] and r3["dry_run"]
+        assert not r4["ok"]
+
+        # Dedupe rapid identical calls
+        ev1 = LiveEvent("tool_call", call_id="c1", name="open_app", args={"name": "Safari"})
+        ev2 = LiveEvent("tool_call", call_id="c2", name="open_app", args={"name": "Safari"})
+        await a._tool(ev1)
+        await a._tool(ev2)
+
+        # Interrupted clears accumulated agent_text
+        a.agent_text = "partial reply"
+        await a._on_event(LiveEvent("interrupted"))
+        assert a.agent_text == ""
+
+    asyncio.run(run())
+    assert len(backend.results) == 2
+    assert backend.results[1][1].get("deduplicated") is True
