@@ -141,6 +141,7 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
     assert default_thinking("gemini-3.8-flash") is None
     assert default_thinking("gemini-3-pro") is None
+    assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
 
     def handler(request):
         body = json.loads(request.content)

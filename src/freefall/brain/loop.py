@@ -117,11 +117,13 @@ class Brain:
         ax_chain: Callable[[float, float], list] | None = None,
         user_idle: Callable[[], float] | None = None,
         pointer=None,
+        done_verifier: Decider | None = None,
     ):
         self.provider = provider
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
         self.decider = decider
+        self.done_verifier = done_verifier
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
@@ -180,12 +182,13 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
-    async def _decide(self, questions, *, text: str, images=()) -> list | None:
-        if self.decider is None:
+    async def _decide(self, questions, *, text: str, images=(), decider: Decider | None = None) -> list | None:
+        d = decider or self.decider
+        if d is None:
             return None
         t0 = time.perf_counter()
         try:
-            answers = await asyncio.wait_for(self.decider.decide(questions, text=text, images=list(images)), 8.0)
+            answers = await asyncio.wait_for(d.decide(questions, text=text, images=list(images)), 8.0)
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -193,7 +196,7 @@ class Brain:
         ms = (time.perf_counter() - t0) * 1000
         self._log(
             "decision",
-            backend=getattr(self.decider, "name", ""),
+            backend=getattr(d, "name", ""),
             ms=round(ms, 1),
             answers=[{k: v for k, v in a.__dict__.items() if v is not None} for a in answers],
         )
@@ -632,9 +635,27 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
-        answers = await self._decide(
-            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}", images=[frame]
-        )
+        if self.done_verifier is not None and not self.cfg.dry_run:
+            q = dq.Question(
+                name="step_done",
+                kind="predicate",
+                instructions=(
+                    "Inspect the actual screenshot pixels strictly (ignore claimed summaries). "
+                    "Is EVERY requirement of the user's task visibly complete right now — including "
+                    "the right app/page, object shape, exact color, size, or playback state? "
+                    "Return probability < 0.2 if anything is still loading, wrong color, missing, or incomplete."
+                ),
+            )
+            answers = await self._decide(
+                [q],
+                text=f"User task: {self.task}\nClaimed completion: {summary}",
+                images=[frame],
+                decider=self.done_verifier,
+            )
+        else:
+            answers = await self._decide(
+                [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}", images=[frame]
+            )
         if not answers:
             return None
         p = answers[0].probability
@@ -725,7 +746,8 @@ class Brain:
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
-                            f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
+                            f"Verifier thinks the task is not done yet (p={p:.2f}): the screenshot does NOT show the "
+                            f"completed task {self.task!r}. Inspect the actual pixels (color, selection, page state) and continue."
                         )
                         self._done_summary = None
                         continue

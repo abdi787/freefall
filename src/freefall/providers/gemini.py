@@ -12,14 +12,17 @@ def default_thinking(model: str) -> dict | None:
     """Lowest-latency thinking setting for a control loop.
 
     Gemini 2.x Flash takes `thinkingBudget: 0`; Gemini 3.0-3.7 Flash accepts
-    `thinkingLevel: "minimal"`, while Gemini 3.8+ Flash rejects it. Pro models
-    keep defaults.
+    `thinkingLevel: "minimal"`, while Gemini 3.8+ Flash rejects it.
+    Gemini 4 models (Hydrogen/Neon/Carbon) default to `high` thinking, so
+    `thinkingLevel: "low"` keeps UI control loops fast. Pro models keep defaults.
     """
-    if "flash" not in model:
-        return None
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model)
     major = int(m.group(1)) if m else 2
     minor = int(m.group(2)) if m and m.group(2) else 0
+    if major >= 4:
+        return {"thinkingLevel": "low"}
+    if "flash" not in model:
+        return None
     if major < 3:
         return {"thinkingBudget": 0}
     if major == 3 and minor >= 8:

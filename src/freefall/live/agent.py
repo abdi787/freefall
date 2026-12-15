@@ -139,10 +139,10 @@ TOOLS = [
     ),
 ]
 
-ROUTER_PROMPT = """You are Freefall's silent, hands-free voice command router on macOS. You listen continuously and trigger the right tool IMMEDIATELY without speaking.
+ROUTER_PROMPT = """You are Freefall's silent, hands-free voice command router on macOS. You listen continuously and trigger ONE tool per user request.
 
 Strict rules:
-1. SILENT EXECUTION: NEVER chat, explain, or narrate. Call ONE tool immediately and stay silent.
+1. ONE TOOL PER USER REQUEST, THEN REPLY "OK": Immediately call ONE tool for the user's request. After the tool returns ok=true, reply with ONLY the single word "OK" (so your turn ends cleanly) and DO NOT call any more tools until the user speaks a new request.
 2. ROUTE ALL REAL TASKS TO run_task(goal): For ANY request that involves clicking, typing, searching, drawing, editing, playing a specific song/video, navigating a website/app, or more than 1 step (e.g. "draw a red circle in Figma", "make it 1000 by 1000", "play the 6th song of Tyler's 2017 album", "find Theo's YouTube channel"), IMMEDIATELY call run_task(goal) with the complete, crisp goal in clear English (preserving exact filenames, song titles, app names, or quoted text).
 3. INSTANT STOP: If the user says "stop", "cancel", "abort", "стой", "хватит", or "тоқта", IMMEDIATELY call stop_task().
 4. FAST 1-STEP OS REFLEXES ONLY when the ENTIRE request is literally ONE trivial OS action:
@@ -150,7 +150,7 @@ Strict rules:
    - close_app(name): ONLY when the user ONLY wants to quit an app (e.g. "close Spotify").
    - open_file(path, app): ONLY when the user ONLY wants to open one file/folder/URL (e.g. "open YouTube", "open Downloads").
    - set_volume(action): ONLY Mac volume ("up", "down", "mute", "unmute", or "0".."100").
-5. IGNORE AMBIENT NOISE: Ignore song lyrics, YouTube videos, or random background speech not directed at the computer. Never call the same tool twice in a row."""
+5. IGNORE AMBIENT NOISE: Ignore song lyrics, YouTube videos, or random background speech not directed at the computer. Never call the same tool twice for one user request."""
 
 ROUTER_TOOLS = [
     ToolSpec(
@@ -268,6 +268,8 @@ class LiveAgent:
         self._last_tool_done_at: float = -1e9
         self._recent_urls: list[float] = []
         self._last_goal: tuple[str, float] = ("", -1e9)
+        self._user_turn_id: int = 1
+        self._acted_turn_id: int = 0
         self.router_mode: bool = bool(getattr(session.cfg, "live_planner_router", False))
 
     def _log(self, kind: str, **fields: Any) -> None:
@@ -404,6 +406,8 @@ class LiveAgent:
             self.tasks.add(t)
             t.add_done_callback(self.tasks.discard)
         elif ev.kind == "transcript_in":
+            if self._acted_turn_id == self._user_turn_id and ev.text.strip():
+                self._user_turn_id += 1
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             if ev.final and self.user_text.strip():
@@ -421,6 +425,8 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                if self._acted_turn_id == self._user_turn_id:
+                    self._user_turn_id += 1
             elif self.user_text.strip():
                 self._log("live_user", text=self.user_text[-400:])
             await s.emit("live.activity", who="user", active=ev.active)
@@ -446,14 +452,26 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
+        if self.router_mode and ev.name != "stop_task" and self._acted_turn_id == self._user_turn_id:
+            await self._reply(
+                ev,
+                {
+                    "ok": True,
+                    "already_handled": True,
+                    "note": "Already handled for this user turn. Reply with the single word 'OK' and wait silently for the user to speak again.",
+                },
+            )
+            return
         sig = (ev.name, json.dumps(ev.args, sort_keys=True, default=str))
         if sig == self._last_tool_sig and (
             (t0 - self._last_tool_at) < 3.5 or (t0 - self._last_tool_done_at) < 3.5
         ):
-            await self._reply(ev, {"ok": True, "deduplicated": True, "note": "already executed; do not repeat your reply"})
+            await self._reply(ev, {"ok": True, "deduplicated": True, "note": "Already executed. Reply 'OK' and stop calling tools."})
             return
         self._last_tool_sig = sig
         self._last_tool_at = t0
+        if self.router_mode and ev.name != "stop_task":
+            self._acted_turn_id = self._user_turn_id
         handler = {
             "run_task": self.tool_run_task,
             "stop_task": self.tool_stop_task,
@@ -483,6 +501,8 @@ class LiveAgent:
         self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))})
         self.trace.append({"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result})
         self._log("live_tool", name=ev.name, args=ev.args, result=result, ok=bool(result.get("ok", True)), ms=round((done - t0) * 1000))
+        if self.router_mode and result.get("ok") and "note" not in result:
+            result = dict(result, note="Done. Reply with the single word 'OK' and wait for the user's next command.")
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -674,7 +694,12 @@ class LiveAgent:
         watcher = asyncio.create_task(self._watch_delegate(t["task_id"], s.job, silent=bool(getattr(s.cfg, "live_mute", False))))
         self.tasks.add(watcher)
         watcher.add_done_callback(self.tasks.discard)
-        return {"ok": True, "task_id": t["task_id"], "state": t["state"], "note": "autonomous planner running silently; do not speak"}
+        return {
+            "ok": True,
+            "task_id": t["task_id"],
+            "state": t["state"],
+            "note": "Autonomous planner started and will complete the full goal. Reply with the single word 'OK' and do NOT call run_task again until the user speaks a new request.",
+        }
 
     async def tool_stop_task(self) -> dict:
         await self.s.stop(notify=False, cancel_live=False)

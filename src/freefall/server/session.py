@@ -361,11 +361,18 @@ class Session:
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
         decision = get_decider(decider or cfg.decider, cfg)
+        done_verifier = None
+        if planning and cfg.verify_done_provider:
+            try:
+                done_verifier = get_decider(cfg.verify_done_provider, cfg)
+            except Exception:
+                done_verifier = None
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         b = SessionBrain(
             provider=get_provider(provider or cfg.provider, cfg),
             decider=decision,
+            done_verifier=done_verifier,
             ring=self.ring,
             executor=sink,
             clock=self.clock,
