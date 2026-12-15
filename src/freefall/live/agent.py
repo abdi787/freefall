@@ -217,6 +217,7 @@ class LiveAgent:
         self.closed = False
         self._last_tool_sig: tuple[str, str] | None = None
         self._last_tool_at: float = -1e9
+        self._last_tool_done_at: float = -1e9
 
     def _log(self, kind: str, **fields: Any) -> None:
         tel = getattr(self.s, "telemetry", None)
@@ -391,7 +392,9 @@ class LiveAgent:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         sig = (ev.name, json.dumps(ev.args, sort_keys=True, default=str))
-        if sig == self._last_tool_sig and (t0 - self._last_tool_at) < 2.5:
+        if sig == self._last_tool_sig and (
+            (t0 - self._last_tool_at) < 3.5 or (t0 - self._last_tool_done_at) < 3.5
+        ):
             await self._reply(ev, {"ok": True, "deduplicated": True, "note": "already executed; do not repeat your reply"})
             return
         self._last_tool_sig = sig
@@ -418,6 +421,7 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        self._last_tool_done_at = done
         self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))})
         self.trace.append({"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result})
         self._log("live_tool", name=ev.name, args=ev.args, result=result, ok=bool(result.get("ok", True)), ms=round((done - t0) * 1000))
