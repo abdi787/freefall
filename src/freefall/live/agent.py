@@ -34,6 +34,7 @@ LIVE_PROMPT = """You are Freefall, a voice and screen assistant on the user's Ma
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
+- open_app(name): launch or focus a macOS app by name (e.g. "Visual Studio Code", "Safari", "Terminal", "Finder"). Always prefer open_app over clicking Launchpad or Spotlight.
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press cmd+a       wait 300
@@ -47,6 +48,15 @@ Tools:
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 TOOLS = [
+    ToolSpec(
+        "open_app",
+        "Launch or focus a macOS application by name (e.g. 'Visual Studio Code', 'Google Chrome', 'Safari', 'Terminal').",
+        {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Application name as shown on macOS."}},
+            "required": ["name"],
+        },
+    ),
     ToolSpec(
         "act",
         "Run Freefall command lines in order (click @\"target\", type \"text\", press KEY, scroll, wait). Use @\"description\" or a find ref instead of coordinates.",
@@ -339,7 +349,14 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
-        handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
+        handler = {
+            "open_app": self.tool_open_app,
+            "act": self.tool_act,
+            "find": self.tool_find,
+            "check": self.tool_check,
+            "say": self.tool_say,
+            "task": self.tool_task,
+        }.get(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
@@ -436,6 +453,34 @@ class LiveAgent:
         if p is None:
             return {"ok": False, "error": "no answer"}
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
+
+    async def tool_open_app(self, name: str = "") -> dict:
+        app = name.strip()
+        if not app or app.startswith("-") or "/" in app or "\x00" in app or len(app) > 80:
+            return {"ok": False, "error": "invalid app name"}
+        if self.s.mode == "dry-run":
+            return {"ok": True, "dry_run": True, "note": f"would open {app}"}
+        aliases = {
+            "vs code": "Visual Studio Code",
+            "vscode": "Visual Studio Code",
+            "chrome": "Google Chrome",
+        }
+        candidates = [aliases.get(app.lower(), app)]
+        if candidates[0] != app:
+            candidates.append(app)
+        last_err = ""
+        for cand in candidates:
+            proc = await asyncio.create_subprocess_exec(
+                "open", "-a", cand,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            if proc.returncode == 0:
+                self.last_act_t = self.s.clock.now()
+                return {"ok": True, "opened": cand}
+            last_err = stderr.decode("utf-8", errors="replace").strip()[:200]
+        return {"ok": False, "error": last_err or f"could not open {app}"}
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])
