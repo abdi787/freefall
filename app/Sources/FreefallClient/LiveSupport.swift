@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import FreefallCore
+import QuartzCore
 
 /// Answers `ax.query`: the actionable elements of the target app (or, only
 /// in a session without a target, the frontmost app) with their frames in
@@ -83,9 +84,21 @@ public final class VoicePlayer {
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     var started = false
+    private let lock = NSLock()
+    private var queuedUntil: Double = 0
+    /// Acoustic room-reverb tail (seconds) after queued audio ends before reopening mic.
+    public var echoTailSeconds: Double = 0.35
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
+
+    /// True while scheduled voice audio is actively playing (plus a short echo tail).
+    public var isSpeaking: Bool {
+        lock.lock()
+        let until = queuedUntil
+        lock.unlock()
+        return CACurrentMediaTime() < until + echoTailSeconds
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -103,17 +116,28 @@ public final class VoicePlayer {
             node.play()
             started = true
         }
+        let now = CACurrentMediaTime()
+        let dur = Double(n) / format.sampleRate
+        lock.lock()
+        queuedUntil = max(now, queuedUntil) + dur
+        lock.unlock()
         node.scheduleBuffer(buf)
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
+        lock.lock()
+        queuedUntil = 0
+        lock.unlock()
         guard started else { return }
         node.stop()
         node.play()
     }
 
     public func stop() {
+        lock.lock()
+        queuedUntil = 0
+        lock.unlock()
         guard started else { return }
         node.stop()
         engine.stop()

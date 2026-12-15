@@ -58,6 +58,8 @@ public final class ClientSession {
     public private(set) var sessionID: String?
     public private(set) var busy = false
     public private(set) var stopped = false
+    /// True while the live agent's speaker audio is actively playing (plus echo tail).
+    public var isAgentSpeaking: Bool { voice.isSpeaking }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     var history: FrameHistory
@@ -365,7 +367,11 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
-                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                if t.role == "user" {
+                    overlay?.model.transcript(t.text)
+                } else {
+                    overlay?.model.streamSay(t.text, final: t.final ?? false)
+                }
                 events.liveTranscript(t)
             }
         case EventType.liveActivity:

@@ -29,21 +29,23 @@ public final class BuddyModel: ObservableObject {
         public var text: String
         public var style: Style
         public var start: Double
+        /// When true, show full text immediately without re-running the type-on animation.
+        public var instant: Bool = false
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
         public func visible(at time: Double) -> Int {
-            guard style == .say else { return text.count }
+            guard style == .say, !instant else { return text.count }
             let per = min(0.022, 0.9 / Double(max(1, text.count)))
             return min(text.count, max(0, Int((time - start) / per)))
         }
         public func expired(at time: Double) -> Bool {
             guard style == .say else { return false }
-            let typed = min(0.9, 0.022 * Double(text.count))
+            let typed = instant ? 0 : min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
             return time > start + typed + 3 + 0.04 * words + Theme.Duration.slow
         }
         public func opacity(at time: Double) -> Double {
             guard style == .say else { return 1 }
-            let typed = min(0.9, 0.022 * Double(text.count))
+            let typed = instant ? 0 : min(0.9, 0.022 * Double(text.count))
             let words = Double(text.split(separator: " ").count)
             let fadeStart = start + typed + 3 + 0.04 * words
             return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
@@ -137,6 +139,12 @@ public final class BuddyModel: ObservableObject {
     public func showError(_ text: String) { set(state: .error, text: String(text.prefix(40))) }
 
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
+    /// Streaming live agent reply: update text smoothly without restarting type-on from char 0.
+    public func streamSay(_ text: String, final: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        bubble = Bubble(text: trimmed, style: .say, start: Self.now, instant: true)
+    }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
     public func requestConfirm(id: String, summary: String, countdown: Double) {

@@ -336,9 +336,17 @@ final class AppState: ObservableObject {
         if on == live { return }
         if !on { endLive(notify: true); return }
         if listening { stopListening() }
-        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
+        mic.onLevel = { [weak self] lv in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let speaking = self.session?.isAgentSpeaking == true
+                self.overlay.model.setMicLevel(speaking ? 0 : lv)
+            }
+        }
         mic.onChunk = { [weak self] c in
             guard let self, self.live else { return }
+            // Half-duplex echo gate: don't feed Freefall's own speaker output back into Live VAD.
+            if self.session?.isAgentSpeaking == true { return }
             self.audioSeq &+= 1
             self.session?.sendAudio(c, seq: self.audioSeq)
         }
